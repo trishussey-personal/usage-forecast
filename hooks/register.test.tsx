@@ -1,9 +1,12 @@
-import type { SessionMeasureInput } from 'claude-code'
+import type { CommandRunInput, On, SessionMeasureInput } from 'claude-code'
 import { expect, mock, test } from 'claude-code/testing'
 
 import {
   DEFAULT_THRESHOLDS,
+  alerts,
+  bandLayout,
   boxes,
+  burnRate,
   clock,
   hint,
   levelFor,
@@ -37,6 +40,7 @@ const BAND = {
   requestId: 'above-prompt',
   props: {
     hasSurvey: false,
+    isCollapsed: false,
     isWorking: false,
     maxRows: 6,
     bodyColumns: 110,
@@ -194,7 +198,7 @@ test('the gauge math', async () => {
 
   // Too early in the window to project.
   expect(pace(5, NOW + 4.8 * HOUR, 5 * HOUR, NOW)).toBeNull()
-  expect(pace(50, NOW + 2.5 * HOUR, 5 * HOUR, NOW)).toEqual({
+  expect(pace(50, NOW + 2.5 * HOUR, 5 * HOUR, NOW)).toMatchObject({
     projected: 100,
     runsOutIn: null,
     remaining: 2.5 * HOUR,
@@ -253,7 +257,7 @@ test('the gauge additions', async () => {
     limits: [],
   }
   const [context] = meters(reading, samples, NOW, T)
-  expect(context!.forecast).toBe('~4 turns until auto-compact')
+  expect(context!.outlook.forecast).toBe('~4 turns until auto-compact')
   expect(context!.trend).toEqual([50, 55, 60])
 })
 
@@ -300,9 +304,9 @@ test('limit turns left counts from the figure now, and hides past 50', async () 
   })
   const run = [40, 44, 48].map(p => ({ at: NOW, tokens: 1, limits: { five_hour: p } }))
   // Another session took it to 60% since the last turn: 4 a turn from 60.
-  expect(meters(reading(60), run, NOW, T)[0]!.turnsNote).toBe('~10 turns left')
+  expect(meters(reading(60), run, NOW, T)[0]!.outlook.note).toBe('~20%/h · ~10 turns left')
   const slow = [30, 30, 30, 30, 30, 31].map(p => ({ at: NOW, tokens: 1, limits: { five_hour: p } }))
-  expect(meters(reading(31), slow, NOW, T)[0]!.turnsNote).toBeUndefined()
+  expect(meters(reading(31), slow, NOW, T)[0]!.outlook.note).toBe('~10%/h')
 })
 
 test('a narrow pane keeps only the sparkline bars that fit', async ($, on) => {
@@ -343,4 +347,348 @@ test('threshold settings that make no sense fall back or are bounded', async () 
     limitWarnAt: 85,
     limitDangerAt: 85,
   })
+})
+
+// Stands for the engine beneath the mod; answers the toasts shown so far.
+function engine(on: On, now = NOW) {
+  const clock = mock.clock(on, { now })
+  const toasts: string[] = []
+  on('ui.toast', (_, e) => {
+    toasts.push(e.text)
+    return { value: undefined }
+  })
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('session.measure', (_, e) => ({ changed: e.changed }))
+  return { clock, toasts }
+}
+
+// One limit and a calm context, as a turn reports them.
+const five = (percentUsed: number, resetsAt: number, context = 10): SessionMeasureInput => ({
+  ...MEASURE,
+  context: { tokens: context * 2000, window: 200_000, percent: context },
+  rateLimits: [{ kind: 'five_hour', percentUsed, resetsAt: new Date(resetsAt).toISOString() }],
+})
+
+test('a gauge that flips between levels in one window toasts once per level', async ($, on) => {
+  const { toasts } = engine(on)
+  // 12 minutes left: too late in the window for the pace to color anything.
+  const reset = NOW + 0.2 * HOUR
+  await $.session.measure(five(75, reset))
+  await $.session.measure(five(60, reset))
+  await $.session.measure(five(75, reset))
+  expect(toasts.length).toBe(1)
+
+  await $.session.measure(five(92, reset))
+  expect(toasts.length).toBe(2)
+  // Better, then worse again: both were announced.
+  await $.session.measure(five(75, reset))
+  await $.session.measure(five(92, reset))
+  expect(toasts.length).toBe(2)
+
+  // The reset time wobbling by a second is the same window.
+  await $.session.measure(five(92, reset + 1000))
+  expect(toasts.length).toBe(2)
+
+  // The next window starts over.
+  await $.session.measure(five(75, reset + 5 * HOUR))
+  expect(toasts.length).toBe(3)
+})
+
+test('context toasts again only after it was emptied', async ($, on) => {
+  const { toasts } = engine(on)
+  const reset = NOW + 4.9 * HOUR
+  await $.session.measure(five(1, reset, 61))
+  await $.session.measure(five(1, reset, 58))
+  await $.session.measure(five(1, reset, 62))
+  expect(toasts.length).toBe(1)
+
+  // A compaction, then filling up again.
+  await $.session.measure(five(1, reset, 15))
+  await $.session.measure(five(1, reset, 61))
+  expect(toasts.length).toBe(2)
+
+  // A compaction from red that lands on yellow is good news: quiet, then red
+  // again speaks.
+  await $.session.measure(five(1, reset, 85))
+  expect(toasts.length).toBe(3)
+  await $.session.measure(five(1, reset, 70))
+  expect(toasts.length).toBe(3)
+  await $.session.measure(five(1, reset, 82))
+  expect(toasts.length).toBe(4)
+
+  // /clear leaves no tokens at all.
+  await $.session.measure(five(1, reset, 0))
+  await $.session.measure(five(1, reset, 61))
+  expect(toasts.length).toBe(5)
+})
+
+test('toast memory survives a reading that leaves the gauge out', async () => {
+  const at = (percent: number) =>
+    meters({ at: NOW, context: null, limits: [{ kind: 'spend_limit', percentUsed: percent }] }, [], NOW, T)
+  const first = alerts(at(75), {})
+  expect(first.fresh.length).toBe(1)
+  const gone = alerts([], first.marks)
+  expect(alerts(at(75), gone.marks).fresh.length).toBe(0)
+})
+
+test('alerts off: no toasts', { options: { alerts: false } }, async ($, on) => {
+  const { toasts } = engine(on)
+  await $.session.measure(MEASURE)
+  expect(toasts.length).toBe(0)
+})
+
+test('band off: nothing of ours above the prompt', { options: { band: false } }, async ($, on) => {
+  engine(on)
+  await $.session.measure(MEASURE)
+  const ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
+  expect(await ui.find({ type: 'Text', text: /Context/ })).toBeUndefined()
+  await ui.unmount()
+})
+
+test('the blocks style draws in the pane and the band', { options: { glyphs: 'blocks' } }, async ($, on) => {
+  engine(on)
+  await $.session.measure(MEASURE)
+  for (const target of [PANE, BAND]) {
+    const ui = await $.ui.mount({ ...target, surface: 'terminal' })
+    expect(await ui.find({ type: 'Text', text: /^█+$/ })).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: /[■□]/ })).toBeUndefined()
+    await ui.unmount()
+  }
+})
+
+test('a narrow band drops its boxes and stays on one row', async ($, on) => {
+  engine(on)
+  await $.session.measure(MEASURE)
+  const draw = async (bodyColumns: number) => {
+    const ui = await $.ui.mount({ ...BAND, surface: 'terminal', props: { ...BAND.props, bodyColumns } })
+    const rows = await ui.findAll({ type: 'Text', text: /^(Ctx|5h|Wk|Context|5-hour|Weekly) .*%$/ })
+    await ui.unmount()
+    return rows.map(row => row.text)
+  }
+  expect(await draw(40)).toEqual(['Ctx 65%', '5h 40%', 'Wk 72%'])
+  expect(await draw(50)).toEqual(['Ctx ■■■□□ 65%', '5h ■■□□□ 40%', 'Wk ■■■■□ 72%'])
+  expect((await draw(110))[0]).toBe('Context ■■■■■■■□□□ 65%')
+})
+
+test('the band layout fits its columns, whatever the gauges', async () => {
+  const limits = ['five_hour', 'seven_day', 'seven_day_opus'].map(kind => ({ kind, percentUsed: 100 }))
+  const context = { tokens: 1, window: 1, percent: 100 }
+  const list = meters({ at: NOW, context, limits }, [], NOW, T)
+  // Four gauges are too wide for ten boxes each at 70 columns, where three have room.
+  expect(bandLayout(list.slice(0, 3), 70).count).toBe(10)
+  expect(bandLayout(list, 70).count).toBe(5)
+  // The roomier layouts start at 66 and 96 columns, as they always have.
+  const small = meters({ at: NOW, context: { ...context, percent: 5 }, limits: [] }, [], NOW, T)
+  expect([65, 66, 95, 96].map(n => [bandLayout(small, n).name, bandLayout(small, n).count])).toEqual([
+    ['short', 5],
+    ['short', 10],
+    ['short', 10],
+    ['label', 10],
+  ])
+  // Exactly wide enough, then one column short.
+  expect(bandLayout(list.slice(0, 3), 48).count).toBe(5)
+  expect(bandLayout(list.slice(0, 3), 47).count).toBe(0)
+  expect(bandLayout(list.slice(0, 3), 48, () => 1).count).toBe(0)
+})
+
+test('an old reading says so in the pane, and marks the limits in the band', async ($, on) => {
+  const { clock } = engine(on)
+  await $.session.measure(MEASURE)
+  await clock.advance(4 * 60_000)
+  const fresh = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await fresh.find({ type: 'Text', text: /^As of/ })).toBeUndefined()
+  await fresh.unmount()
+
+  await clock.advance(2 * 60_000)
+  const pane = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect((await pane.find({ type: 'Text', text: /^As of/ }))?.text).toMatch(/^As of 6m ago\./)
+  await pane.unmount()
+
+  const band = await $.ui.mount({ ...BAND, surface: 'terminal' })
+  expect((await band.find({ type: 'Text', text: /^5-hour / }))?.text).toMatch(/ ~40%$/)
+  expect((await band.find({ type: 'Text', text: /^Weekly / }))?.text).toMatch(/ ~72%$/)
+  // Context is this session's own: it is never out of date.
+  expect((await band.find({ type: 'Text', text: /^Context / }))?.text).toMatch(/ 65%$/)
+  await band.unmount()
+})
+
+test('/gauges opens the pane, hides the band and forgets the history', async ($, on) => {
+  const { toasts } = engine(on)
+  const run = async (args = '') => {
+    const typed = { command: 'gauges', args, origin: { kind: 'composer' }, presentation: { isFullscreen: false, columns: 80 } }
+    return (await $.command.run(typed as CommandRunInput)).text
+  }
+  const hasBand = async () => {
+    const ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
+    const found = await ui.find({ type: 'Text', text: /Context/ })
+    await ui.unmount()
+    return found !== undefined
+  }
+  await $.session.measure(MEASURE)
+  await $.session.measure({ ...MEASURE, context: { tokens: 134_000, window: 200_000, percent: 67 } })
+  expect(toasts.length).toBe(2)
+
+  expect(await run()).toBe('Usage gauges opened.')
+  expect(await run('nonsense')).toMatch(/^Usage: /)
+
+  expect(await hasBand()).toBe(true)
+  expect(await run('band')).toMatch(/^Band hidden/)
+  expect(await hasBand()).toBe(false)
+  expect(await run(' BAND ')).toMatch(/^Band shown/)
+  expect(await hasBand()).toBe(true)
+
+  const turnsLine = async () => {
+    const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+    const found = await ui.find({ type: 'Text', text: /turns? left at this pace/ })
+    await ui.unmount()
+    return found !== undefined
+  }
+  expect(await turnsLine()).toBe(true)
+  expect(await run('reset')).toMatch(/cleared/)
+  expect(await turnsLine()).toBe(false)
+  // The toast memory went too: the same levels speak again.
+  await $.session.measure(MEASURE)
+  expect(toasts.length).toBe(4)
+})
+
+test('a band choice yields once the setting changes in /config', { options: { band: false } }, async ($, on) => {
+  engine(on)
+  on('command.register', () => ({ value: { command: 'gauges' } }))
+  on('session.usage', () => ({ value: { ...MEASURE, startedAt: NOW } as never }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  // Chosen while the setting was on; the module then reloaded with it off.
+  let stored: unknown = { shape: 'band-1', value: { isOn: true, setting: true } }
+  on('state.get', { key: 'band' }, () => ({ value: { value: stored, version: 1 } }) as never)
+  on('state.set', { key: 'band' }, (_, e) => {
+    stored = e.value
+    return { value: { isSet: true, version: 2 } } as never
+  })
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  const ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
+  expect(await ui.find({ type: 'Text', text: /Context/ })).toBeUndefined()
+  await ui.unmount()
+})
+
+test('the hint follows the model and effort of the last turn', async ($, on) => {
+  engine(on)
+  on('turn.step', async function* (_, e) {
+    return { turnId: e.turnId, index: e.index, answer: '', toolUses: [] } as never
+  })
+  await $.session.measure(MEASURE)
+  const step = async (index: number, model: string, more = {}) => {
+    const stream = $.turn.step({ turnId: 't', index, model, messageCount: 1, ...more } as never)
+    for await (const _ of stream) void _
+  }
+  const advice = async () => {
+    const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+    const found = await ui.find({ type: 'Text', text: / tight until / })
+    await ui.unmount()
+    return found?.text
+  }
+  await step(0, 'claude-opus-5-5', { effort: 'high' })
+  expect(await advice()).toMatch(/^Weekly tight until .* · try lower effort \(high\)$/)
+  // A subagent's request is not the main thread's.
+  await step(0, 'claude-sonnet-5-5', { agentId: 'a1' })
+  expect(await advice()).toMatch(/lower effort \(high\)$/)
+  await step(0, 'claude-sonnet-5-5', { effort: 'low' })
+  expect(await advice()).toMatch(/Haiku for simple steps$/)
+})
+
+test('a limit of an unknown kind gets a readable name', async () => {
+  const name = (kind: string) => {
+    const [meter] = meters({ at: NOW, context: null, limits: [{ kind, percentUsed: 5 }] }, [], NOW, T)
+    return [meter!.label, meter!.short]
+  }
+  expect(name('seven_day_opus')).toEqual(['Seven day opus', 'Wk opus'])
+  expect(name('overage')).toEqual(['Overage', 'Overage'])
+  expect(name('monthly_limit')).toEqual(['Monthly limit', 'Monthly'])
+  expect(name('seven_day')).toEqual(['Weekly', 'Wk'])
+})
+
+test('each limit forecast has its burn rate', async ($, on) => {
+  expect(burnRate(40 / (3 * HOUR), 5 * HOUR)).toBe('~13%/h')
+  expect(burnRate(72 / (72 * HOUR), 7 * 24 * HOUR)).toBe('~24%/day')
+  expect(burnRate(1 / (4 * HOUR), 5 * HOUR)).toBe('<1%/h')
+
+  const { toasts } = engine(on)
+  await $.session.measure(MEASURE)
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await ui.find({ type: 'Text', text: /^~13%\/h$/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /^~24%\/day$/ })).toBeDefined()
+  await ui.unmount()
+  expect(toasts.some(text => /%\/(h|day)/.test(text))).toBe(false)
+})
+
+test(
+  'a gauge turned off is not drawn and does not toast',
+  { options: { showContext: false, showWeekly: false } },
+  async ($, on) => {
+    const { toasts } = engine(on)
+    await $.session.measure(MEASURE)
+    for (const target of [PANE, BAND]) {
+      const ui = await $.ui.mount({ ...target, surface: 'terminal' })
+      expect(await ui.find({ type: 'Text', text: /5-hour/ })).toBeDefined()
+      expect(await ui.find({ type: 'Text', text: /Context|Weekly/ })).toBeUndefined()
+      await ui.unmount()
+    }
+    expect(toasts.length).toBe(0)
+  },
+)
+
+test(
+  'with every gauge off the pane says where they went',
+  { options: { showContext: false, showFiveHour: false, showWeekly: false } },
+  async ($, on) => {
+    engine(on)
+    await $.session.measure(MEASURE)
+    const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+    expect(await ui.find({ type: 'Text', text: /off in \/config/ })).toBeDefined()
+    await ui.unmount()
+  },
+)
+
+test('the 24h clock', { options: { clock: '24h' } }, async ($, on) => {
+  expect(clock(NOW + HOUR, NOW, '24h')).toMatch(/^\d\d:\d\d$/)
+  expect(clock(NOW + 72 * HOUR, NOW, '24h')).toMatch(/^(Sun|Mon|Tue|Wed|Thu|Fri|Sat) \d\d:\d\d$/)
+
+  engine(on)
+  await $.session.measure(MEASURE)
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await ui.find({ type: 'Text', text: /^resets in 2h 0m · \d\d:\d\d$/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /tight until \w{3} \d\d:\d\d/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /\d(am|pm)/ })).toBeUndefined()
+  await ui.unmount()
+})
+
+test('a reload keeps the age of figures that did not change', async ($, on) => {
+  const { clock } = engine(on)
+  on('command.register', () => ({ value: { command: 'gauges' } }))
+  on('session.usage', () => ({ value: { ...MEASURE, startedAt: NOW } as never }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  await $.session.measure(MEASURE)
+  await clock.advance(10 * 60_000)
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await ui.find({ type: 'Text', text: /^As of 10m ago/ })).toBeDefined()
+  await ui.unmount()
+})
+
+test('toast memory stored by 0.2.3 is declined', async ($, on) => {
+  const { toasts } = engine(on)
+  const stored = { shape: 'alerted-1', value: { context: 'warn@' } }
+  on('state.get', { key: 'alerted' }, () => ({ value: { value: stored, version: 1 } }) as never)
+  on('state.set', { key: 'alerted' }, () => ({ value: { isSet: true, version: 2 } }) as never)
+  await $.session.measure(MEASURE)
+  expect(toasts.length).toBe(2)
+})
+
+test('no room to spare while a gauge that is turned off is nearly full', async () => {
+  const limits = [
+    { kind: 'five_hour', percentUsed: 20, resetsAt: new Date(NOW + HOUR / 2).toISOString() },
+    { kind: 'seven_day', percentUsed: 97, resetsAt: new Date(NOW + HOUR).toISOString() },
+  ]
+  const all = meters({ at: NOW, context: null, limits }, [], NOW, T)
+  const shown = all.filter(one => one.id === 'five_hour')
+  expect(hint(shown, null, NOW)).toMatch(/^Room to spare/)
+  expect(hint(shown, null, NOW, '12h', all)).toBeUndefined()
 })

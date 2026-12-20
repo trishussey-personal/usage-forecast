@@ -1,0 +1,60 @@
+name: check
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  release-hygiene:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: AGENTS.md matches CLAUDE.md
+        run: |
+          if [ -L AGENTS.md ] || ! diff CLAUDE.md AGENTS.md; then
+            echo "::error file=AGENTS.md::AGENTS.md must be a plain copy of CLAUDE.md. Run: cp CLAUDE.md AGENTS.md"
+            exit 1
+          fi
+
+      # The plugin cache compares versions, not commits: without a bump,
+      # installs keep the old copy. HEAD is the PR merged into the base branch,
+      # so HEAD^1 is the base it would land on.
+      - name: Version bumped when hooks/ or types/ change
+        run: |
+          if git diff --quiet HEAD^1 HEAD -- hooks types; then
+            echo "hooks/ and types/ are unchanged."
+            exit 0
+          fi
+          git show HEAD^1:.claude-plugin/plugin.json > "$RUNNER_TEMP/base.json"
+          old=$(jq -r .version "$RUNNER_TEMP/base.json")
+          new=$(jq -r .version .claude-plugin/plugin.json)
+          echo "base $old, this branch $new"
+          for version in "$old" "$new"; do
+            if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "::error file=.claude-plugin/plugin.json::version '$version' is not in the form 1.2.3."
+              exit 1
+            fi
+          done
+          highest=$(printf '%s\n%s\n' "$old" "$new" | sort -V | tail -n 1)
+          if [ "$new" = "$old" ] || [ "$new" != "$highest" ]; then
+            echo "::error file=.claude-plugin/plugin.json::hooks/ or types/ changed: raise version above $old."
+            exit 1
+          fi
+
+  validate-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      # Needs no login. Pinned, so a CLI release can't break an unrelated PR.
+      - run: npm install --global @anthropic-ai/claude-code@2.1.332
+      - run: claude plugin validate .
+      - run: claude plugin test .

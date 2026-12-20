@@ -12,12 +12,13 @@ Context                    65% Watch
 ■■■■■■■■□□□□□□□□□□□□
 resets in 2h 0m · 4:42pm   ▁▁▂▃
 On pace for ~67% at reset
-~15 turns left
+~13%/h · ~15 turns left
 
 Weekly                     72% Watch
 ■■■■■■■■■■■■■■□□□□□□
 resets in 4d 0h · Thu 9:00am ▁▂▄
 Runs out in 1d 4h, 2d 20h before reset
+~24%/day
 
 Weekly tight until Thu 9:00am · try lower effort (high)
 ```
@@ -28,21 +29,30 @@ And a one-line band above the prompt (terminal and desktop):
 Context ■■■■■■■□□□ 65%   5-hour ■■■■□□□□□□ 40%   Weekly ■■■■■■■□□□ 72%
 ```
 
+In a narrow window the band shortens its names and boxes, then drops the boxes, to stay on one row:
+
+```text
+Ctx 65%  5h 40%  Wk 72%
+```
+
 ## How it works
 
 - **Where the numbers come from.** `$.session.usage()` and the `session.measure` event, the same figures the status line uses. Context is input tokens over the model's window. The 5-hour and weekly figures are what the last API reply reported.
 - **Colors.** The mod uses the theme colors `success`, `warning` and `error`, not fixed hex values. They follow your Claude Code theme, so they work in light and dark mode.
 - **Words beside the colors.** Each gauge also says **OK**, **Watch** or **High**, so it reads without color.
 - **Pace forecast.** A straight line over the part of the window that's gone. If that line hits 100% before the reset, the gauge turns yellow even under your threshold. No forecast until 10% of the window has passed, because earlier guesses are noise.
+- **Burn rate.** The same line as a speed: percent per hour for the 5-hour window, per day for the weekly one.
 - **Turns left.** Average growth per turn since the last drop (a compaction, `/clear` or a reset). For context it counts toward the auto-compact line when auto-compact is on, since that is what you hit first; for the 5-hour and weekly windows, toward 100%, shown only up to 50 turns (beyond that, whole-point steps make it noise).
 - **Sparklines.** The last dozen turns of each gauge, scaled to their own range (at least 5 points, so a one-point step draws small), and only as many bars as fit beside the countdown.
 - **Reset times.** Each countdown also gives the clock time, in the time zone of the machine Claude Code runs on, with the day when it is more than 20 hours out.
 - **Hint line.** At most one dim line at the bottom of the pane, only when there is something to say: a limit running tight (with the lever that would help, from your current model and effort), context about to auto-compact, or room to spare before a reset under an hour away. The band never changes shape for it.
-- **Toasts.** One toast the first time a gauge turns yellow or red in a window. Never repeated for the same window and level.
+- **Toasts.** One toast when a gauge turns yellow and one when it turns red, once each per window. A gauge that improves, or flips back and forth, stays quiet. For context, a compaction or `/clear` starts over.
+- **Old readings.** After 5 minutes without a reply, the band dims the 5-hour and weekly gauges and marks them `~40%`, and the pane says how old the reading is.
 
 | Hook | What it does |
 | --- | --- |
 | `session.start` | First reading, `/gauges` command, opens the pane, starts a one-minute tick for countdowns |
+| `command.run` | Answers `/gauges`, `/gauges reset` and `/gauges band` |
 | `session.measure` | New reading after each turn, and whenever a limit moves a whole point; a per-turn sample for turns left and sparklines |
 | `turn.step` | Notes the main thread's model and effort for the hint line; changes nothing |
 | `ui.render` `Pane` | The full gauges, on every surface (terminal, desktop, VS Code, mobile) |
@@ -74,19 +84,36 @@ All in `/config`, under the plugin:
 | --- | --- |
 | Context: yellow at / red at | 60% / 80% |
 | Limits: yellow at / red at | 70% / 90% |
+| Show the context gauge | on |
+| Show the 5-hour gauge | on |
+| Show the weekly gauge | on |
 | Box style | `boxes` (■□), or `blocks` (█░) if ■ looks off in your font |
+| Clock | `12h` (4:42pm), or `24h` (16:42) |
 | One-line band above the prompt | on |
 | Toasts | on |
 
+A gauge you turn off isn't drawn, doesn't toast and gives no hints of its own.
+
 Thresholds are kept between 0 and 100, a value that isn't a number falls back to the default, and a yellow line set above red drops to red's.
 
-Run `/gauges` to reopen the pane after closing it.
+## Commands
+
+| Command | What it does |
+| --- | --- |
+| `/gauges` | Reopens the pane after you close it |
+| `/gauges reset` | Clears the turn history (turns left, sparklines) and the toast memory |
+| `/gauges band` | Hides or shows the band for this session; the `/config` setting stays as it is |
 
 ## Limits
 
-- **Limits only update when this session talks to the API.** Other sessions, claude.ai chats and Cowork spend the same 5-hour and weekly windows. The pane says how old the reading is after 5 minutes.
+- **Limits only update when this session talks to the API.** Other sessions, claude.ai chats and Cowork spend the same 5-hour and weekly windows. After 5 minutes the band and the pane mark the reading as old.
 - **Rate limits need a subscription.** On an API key there are no 5-hour or weekly figures; the context gauge still works.
 - **The context percentage is of the full window.** Auto-compact fires before 100%, so Claude Code's own notice can read higher.
+- **Not in Code Projects threads or on claude.ai.** Project threads run in the cloud, with no Claude Code screen to draw on and hooks turned off. Keep a local Claude Code session open instead: project threads spend the same 5-hour and weekly windows, so its gauges include them after its next reply.
+
+## Privacy
+
+The mod makes no network calls, reads and writes no files, and runs no shell commands. It reads the usage figures Claude Code already has, and keeps them in Claude Code's own session state. You can check: `claude plugin validate .` lists every call it makes.
 
 ## Develop
 
@@ -94,5 +121,9 @@ Run `/gauges` to reopen the pane after closing it.
 claude plugin validate .
 claude plugin test .
 ```
+
+`tsconfig.json` extends `.claude-plugin/types/`, which Claude Code generates and git ignores. In a fresh clone your editor shows type errors until you load the mod once with `claude --plugin-dir .`.
+
+On pull requests, `.github/workflows/check.yml` runs both commands. It also fails if `hooks/` or `types/` changed without a higher `version` in `plugin.json`, or if `AGENTS.md` differs from `CLAUDE.md`.
 
 The pure math lives in `hooks/gauge.ts`; the hooks and drawing in `hooks/register.tsx`.
