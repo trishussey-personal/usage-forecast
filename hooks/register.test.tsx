@@ -899,3 +899,22 @@ test('the pane gives the age of its oldest figure', async ($, on) => {
   expect(await ui.find({ type: 'Text', text: /^As of 10m ago/ })).toBeDefined()
   await ui.unmount()
 })
+
+test('a limit that moves is a new report; one that only leaves is not', async ($, on) => {
+  const { clock } = engine(on)
+  const weekly = async () => {
+    const ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
+    const found = await ui.find({ type: 'Text', text: /^Weekly / })
+    await ui.unmount()
+    return found?.text
+  }
+  await $.session.measure(MEASURE)
+  await clock.advance(6 * 60_000)
+  // The 5-hour window ran out and left: the weekly figure is as old as it was.
+  const left = MEASURE.rateLimits.filter(one => one.kind === 'seven_day')
+  await $.session.measure({ ...MEASURE, rateLimits: left, changed: ['rateLimits'] })
+  expect(await weekly()).toMatch(/ ~72%$/)
+
+  await $.session.measure({ ...MEASURE, rateLimits: [{ ...left[0]!, percentUsed: 73 }], changed: ['rateLimits'] })
+  expect(await weekly()).toMatch(/ 73%$/)
+})

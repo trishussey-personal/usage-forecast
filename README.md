@@ -48,7 +48,7 @@ Ctx 65%  5h 40%  Wk 72%
 - **Reset times.** Each countdown also gives the clock time, in the time zone of the machine Claude Code runs on, with the day when it is more than 20 hours out.
 - **Hint line.** At most one dim line at the bottom of the pane, only when there is something to say: a limit running tight (with the lever that would help, from your current model and effort), context about to auto-compact, or room to spare before a reset under an hour away. The band never changes shape for it.
 - **Toasts.** One toast when a gauge turns yellow and one when it turns red, once each per window. A gauge that improves, or flips back and forth, stays quiet. For context, a compaction or `/clear` starts over.
-- **Old readings.** After 5 minutes without a reply in any session, the band dims the 5-hour and weekly gauges and marks them `~40%`, and the pane says how old the reading is.
+- **Old readings.** After 5 minutes without a reply in any session, the band dims the 5-hour and weekly gauges and marks them `~40%`, and the pane says how old the reading is. Figures from before the mod loaded are marked the same way until the next reply.
 
 | Hook | What it does |
 | --- | --- |

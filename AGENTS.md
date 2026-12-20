@@ -12,7 +12,7 @@ A Claude Code mod (plugin) that draws three usage gauges: context window, 5-hour
 - `hooks/gauge.ts` — the pure math: levels, pace, turns left, boxes, durations, which toasts to show, the band's layout, which session's limit figures are newest.
 - `hooks/register.test.tsx` — tests, run with `claude plugin test .`.
 - `types/index.d.ts` — the plugin's public types. `.claude-plugin/types/` is generated and ignored by git.
-- `.github/workflows/check.yml` — PR checks: validate, tests, a version bump when `hooks/` or `types/` change, `AGENTS.md` equal to `CLAUDE.md`.
+- `.github/workflows/check.yml` — validate and tests on PRs and pushes to `main`; on PRs also a version bump when `hooks/` or `types/` change, `AGENTS.md` equal to `CLAUDE.md`.
 - `README.md` — the user-facing docs, including the settings table.
 
 Fixed locations:
@@ -51,3 +51,4 @@ Fixed locations:
 - 2026-12-19: Don't pass `$` to a function defined inside `register`: the module is refused ("$ is followed nowhere else"). Helpers that take `$` must be declared at the top of the file, with settings passed in as an argument.
 - 2026-12-19: In tests, `$` has no `$.state`. To seed a stored value, answer `on('state.get', { key }, …)` with `{ value: { value: { shape, value }, version } }`. `$.command.run` needs `args` spelled out, and a `turn.step` stand-in must return the same `turnId` and `index`.
 - 2026-12-19: A test that checks widths beside a reset time must not rely on this Mac's time zone: `12:00pm` is wider than `5:00am`, so one passed here and failed on GitHub (UTC). Setting `TZ` for `claude plugin test` changes nothing here; loop over reset hours instead.
+- 2026-12-19: When checking a stored time against now, read the clock after the store, not before: another session can write in between, and its newer figure then looks like the future and gets dropped.
