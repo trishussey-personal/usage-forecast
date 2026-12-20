@@ -1,10 +1,12 @@
 // Pure gauge logic: no $, so the hooks module and the tests share it.
 
 import type {
+  UsageForecastAlert,
   UsageForecastLimit,
   UsageForecastModel,
   UsageForecastReading,
   UsageForecastSample,
+  UsageForecastShared,
 } from '../types'
 
 export type Level = 'ok' | 'warn' | 'danger'
@@ -59,21 +61,31 @@ export type Meter = {
   isPending?: boolean
   // "76k / 200k", or "resets in 2h 14m".
   detail: string
-  // "~9 turns left", "on pace for ~58% at reset", "runs out in 1h 10m ...".
-  forecast?: string
   // Percent at each recent turn, oldest first, for the sparkline.
   trend: number[]
+  resetsAt?: number
+  // When a limit's figure was reported. Context is always this session's own.
+  at?: number
+  outlook: Outlook
+}
+
+// Where a gauge is heading. Every field is absent when there is too little to
+// go on.
+export type Outlook = {
+  // "On pace for ~58% at reset", "Runs out in 1h 10m ...", and for context
+  // "~9 turns left at this pace". Toasts repeat it.
+  forecast?: string
+  // "~13%/h · ~15 turns left" for a limit: its own line, kept out of toasts.
+  note?: string
   // Turns until the window fills (or context auto-compacts), at recent pace.
   turnsLeft?: number
-  // "~15 turns left" for a limit, drawn beside the forecast but kept out of
-  // toasts; context says it in its forecast.
-  turnsNote?: string
   // Context counts toward the auto-compact line, not the full window.
   compacts?: boolean
   // The straight-line pace runs the window out before it resets.
   runsOut?: boolean
-  resetsAt?: number
 }
+
+export type ClockStyle = '12h' | '24h'
 
 const HOUR = 3_600_000
 const DAY = 24 * HOUR
@@ -83,6 +95,19 @@ const WINDOWS: Record<string, { label: string; short: string; lengthMs?: number 
   five_hour: { label: '5-hour', short: '5h', lengthMs: 5 * HOUR },
   seven_day: { label: 'Weekly', short: 'Wk', lengthMs: 7 * DAY },
   spend_limit: { label: 'Spend', short: '$' },
+}
+
+// A window this version has no name for: "seven_day_opus" reads
+// "Seven day opus", and "Wk opus" where space is tight.
+function nameFor(kind: string): { label: string; short: string } {
+  const words = kind.split(/[_\s-]+/).filter(Boolean)
+  const spaced = words.join(' ') || 'Limit'
+  const label = spaced[0]!.toUpperCase() + spaced.slice(1)
+  const family = Object.keys(WINDOWS).find(one => kind.startsWith(`${one}_`))
+  const short = family
+    ? `${WINDOWS[family]!.short} ${kind.slice(family.length + 1).replace(/_/g, ' ')}`
+    : label.split(' ')[0]!
+  return { label, short }
 }
 
 // Below this share of a window gone, a projection is noise (3% in five
@@ -116,9 +141,10 @@ export function levelFor(percent: number, warnAt: number, dangerAt: number): Lev
   return 'ok'
 }
 
+const RANK: Record<Level, number> = { ok: 0, warn: 1, danger: 2 }
+
 function worse(a: Level, b: Level): Level {
-  const rank = { ok: 0, warn: 1, danger: 2 }
-  return rank[a] >= rank[b] ? a : b
+  return RANK[a] >= RANK[b] ? a : b
 }
 
 // Boxes filled for a percentage: any use at all shows one box, and only a
@@ -141,12 +167,15 @@ export function duration(ms: number): string {
 }
 
 // A reset as a wall-clock time in the runtime's local zone: "4:42pm" within
-// the day, "Fri 9:00am" further out.
-export function clock(at: number, now: number): string {
+// the day, "Fri 9:00am" further out; "16:42" and "Fri 09:00" on a 24h clock.
+export function clock(at: number, now: number, style: ClockStyle = '12h'): string {
   const date = new Date(at)
   const hours = date.getHours()
   const minutes = String(date.getMinutes()).padStart(2, '0')
-  const time = `${hours % 12 || 12}:${minutes}${hours < 12 ? 'am' : 'pm'}`
+  const time =
+    style === '24h'
+      ? `${String(hours).padStart(2, '0')}:${minutes}`
+      : `${hours % 12 || 12}:${minutes}${hours < 12 ? 'am' : 'pm'}`
   if (at - now < 20 * HOUR) return time
   return `${['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'][date.getDay()]} ${time}`
 }
@@ -174,7 +203,7 @@ export function tokens(n: number): string {
 }
 
 // Straight-line pace over the part of the window gone: where it lands at the
-// reset, and whether it runs out first.
+// reset, whether it runs out first, and how fast it is going.
 export function pace(percent: number, resetsAt: number, lengthMs: number, now: number) {
   const remaining = resetsAt - now
   const elapsed = lengthMs - remaining
@@ -187,7 +216,15 @@ export function pace(percent: number, resetsAt: number, lengthMs: number, now: n
     projected: Math.round(percent + perMs * remaining),
     runsOutIn: msToFull < remaining ? msToFull : null,
     remaining,
+    perMs,
   }
+}
+
+// "~13%/h", or "~24%/day" for a window of days, where an hour barely shows.
+export function burnRate(perMs: number, lengthMs: number): string {
+  const [unit, ms] = lengthMs > DAY ? ['day', DAY] : ['h', HOUR]
+  const percent = Math.round(perMs * ms)
+  return percent < 1 ? `<1%/${unit}` : `~${percent}%/${unit}`
 }
 
 // Turns left before a value reaches its ceiling, from the average growth of
@@ -231,12 +268,13 @@ function contextMeter(
     level: levelFor(context.percent, t.contextWarnAt, t.contextDangerAt),
     isReset: false,
     detail: `${tokens(context.tokens)} / ${tokens(context.window)}`,
-    forecast: left === null ? undefined : `${turns(left)} ${until}`,
     trend: samples
       .filter(one => one.window)
       .map(one => Math.round((one.tokens / one.window!) * 100)),
-    ...(left === null ? {} : { turnsLeft: left }),
-    ...(ceiling === context.window ? {} : { compacts: true }),
+    outlook: {
+      ...(left === null ? {} : { forecast: `${turns(left)} ${until}`, turnsLeft: left }),
+      ...(ceiling === context.window ? {} : { compacts: true }),
+    },
   }
 }
 
@@ -246,8 +284,10 @@ const MAX_TURNS = 50
 function limitMeter(
   limit: UsageForecastLimit,
   samples: UsageForecastSample[],
+  readAt: number,
   now: number,
   t: Thresholds,
+  clockStyle: ClockStyle,
 ): Meter {
   const known = WINDOWS[limit.kind]
   const resetsAt = limit.resetsAt ? Date.parse(limit.resetsAt) : NaN
@@ -256,11 +296,19 @@ function limitMeter(
   const percent = isReset ? 0 : limit.percentUsed
   let level = levelFor(percent, t.limitWarnAt, t.limitDangerAt)
   let forecast: string | undefined
+  let rate: string | undefined
   let runsOut = false
   const trend = samples
     .map(one => one.limits?.[limit.kind])
     .filter((v): v is number => v !== undefined)
-  const counted = isReset || percent >= 100 ? null : turnsLeft(trend, 100, percent)
+  // Count this window's turns alone: the figure may be another session's, in a
+  // window that began after this one's last turn.
+  const startsAt = hasReset && known?.lengthMs ? resetsAt - known.lengthMs : -Infinity
+  const run = samples
+    .filter(one => one.at >= startsAt)
+    .map(one => one.limits?.[limit.kind])
+    .filter((v): v is number => v !== undefined)
+  const counted = isReset || percent >= 100 ? null : turnsLeft(run, 100, percent)
   const left = counted !== null && counted <= MAX_TURNS ? counted : null
 
   if (isReset) {
@@ -269,6 +317,7 @@ function limitMeter(
     forecast = 'Limit reached'
   } else if (hasReset && known?.lengthMs) {
     const p = pace(percent, resetsAt, known.lengthMs, now)
+    if (p) rate = burnRate(p.perMs, known.lengthMs)
     if (p?.runsOutIn != null) {
       level = worse(level, 'warn')
       runsOut = true
@@ -278,23 +327,30 @@ function limitMeter(
     }
   }
 
+  const note = [rate, left === null ? undefined : `${turns(left)} left`].filter(Boolean).join(' · ')
+  const { label, short } = known ?? nameFor(limit.kind)
+
   return {
     id: limit.kind,
-    label: known?.label ?? limit.kind,
-    short: known?.short ?? limit.kind.slice(0, 3),
+    label,
+    short,
     percent,
     level,
     isReset,
     detail: isReset
       ? 'reset'
       : hasReset
-        ? `resets in ${duration(resetsAt - now)} · ${clock(resetsAt, now)}`
+        ? `resets in ${duration(resetsAt - now)} · ${clock(resetsAt, now, clockStyle)}`
         : '',
-    forecast,
     trend,
-    ...(left === null ? {} : { turnsLeft: left, turnsNote: `${turns(left)} left` }),
-    ...(runsOut ? { runsOut } : {}),
+    at: limit.at ?? readAt,
     ...(hasReset ? { resetsAt } : {}),
+    outlook: {
+      ...(forecast ? { forecast } : {}),
+      ...(note ? { note } : {}),
+      ...(left === null ? {} : { turnsLeft: left }),
+      ...(runsOut ? { runsOut } : {}),
+    },
   }
 }
 
@@ -313,7 +369,59 @@ function pendingContext(): Meter {
     isPending: true,
     detail: 'Fills after the next reply',
     trend: [],
+    outlook: {},
   }
+}
+
+// Two reset times for one window: the same moment, give or take a wobble.
+const isSameReset = (a: number, b: number) => Math.abs(a - b) <= 60_000
+
+// What the store holds, checked: it is a file, and another version of the mod
+// may have written it. A reading time ahead of now (a clock set back) would
+// never be beaten, so it is dropped; so are windows long over or absurdly far
+// off, and the reset time is written out afresh.
+export function sharedFrom(stored: unknown, now: number): UsageForecastShared {
+  if (typeof stored !== 'object' || stored === null || Array.isArray(stored)) return {}
+  const good = Object.entries(stored).flatMap(([kind, one]) => {
+    const { at, percentUsed, resetsAt } = (one ?? {}) as Record<string, unknown>
+    const reset = typeof resetsAt === 'string' ? Date.parse(resetsAt) : NaN
+    return typeof at === 'number' && at <= now &&
+      typeof percentUsed === 'number' && percentUsed >= 0 && percentUsed <= 1000 &&
+      reset > now - 7 * DAY && reset < now + 366 * DAY
+      ? [[kind, { at, percentUsed, resetsAt: new Date(reset).toISOString() }] as const]
+      : []
+  })
+  return Object.fromEntries(good)
+}
+
+// The shared figures with a reading's own added where they are newer.
+export function share(shared: UsageForecastShared, reading: UsageForecastReading): UsageForecastShared {
+  const next = { ...shared }
+  for (const { kind, percentUsed, resetsAt } of reading.limits) {
+    if (!resetsAt || (shared[kind]?.at ?? 0) > reading.at) continue
+    next[kind] = { at: reading.at, percentUsed, resetsAt }
+  }
+  return next
+}
+
+// The reading with each limit at its newest known figure. The mod cannot see
+// which account a session uses, so it goes by the window: another session's
+// figure counts only for a limit this session has too, in the same window, or
+// in a live one after this session's own has ended.
+export function freshest(
+  reading: UsageForecastReading,
+  shared: UsageForecastShared,
+  now: number,
+): UsageForecastReading {
+  const limits = reading.limits.map(own => {
+    const other = shared[own.kind]
+    if (!other || other.at <= reading.at || !own.resetsAt) return own
+    const ownReset = Date.parse(own.resetsAt)
+    const otherReset = Date.parse(other.resetsAt)
+    const isOurs = isSameReset(ownReset, otherReset) || (ownReset <= now && otherReset > now)
+    return isOurs ? { kind: own.kind, ...other } : own
+  })
+  return { ...reading, limits }
 }
 
 // Every gauge the reading has a figure for, context first, then the windows.
@@ -324,47 +432,123 @@ export function meters(
   samples: UsageForecastSample[],
   now: number,
   t: Thresholds,
+  clockStyle: ClockStyle = '12h',
 ): Meter[] {
   const list: Meter[] = []
   if (reading.context) list.push(contextMeter(reading.context, reading.compactAt, samples, t))
   else if (reading.contextPending) list.push(pendingContext())
-  for (const limit of reading.limits) list.push(limitMeter(limit, samples, now, t))
+  for (const limit of reading.limits) list.push(limitMeter(limit, samples, reading.at, now, t, clockStyle))
   const rank = (id: string) => (ORDER.includes(id) ? ORDER.indexOf(id) : ORDER.length)
   return list.sort((a, b) => rank(a.id) - rank(b.id))
 }
 
+// A drop of this many points is a compaction, a /clear or a bigger window, not
+// the small dip of an old tool result leaving the context.
+const CONTEXT_DROP = 10
+
+// What still holds of a gauge's mark: nothing in a limit's next window (a reset
+// time that clearly moved, not a second's wobble), and for a context that was emptied,
+// the level it landed at, so a compaction from red to yellow stays quiet.
+function carryMark(meter: Meter, mark: UsageForecastAlert): UsageForecastAlert | undefined {
+  if (meter.id === 'context') {
+    const isEmptied = meter.isPending || meter.percent <= mark.percent - CONTEXT_DROP
+    if (!isEmptied) return mark
+    return meter.level === 'ok' ? undefined : { level: meter.level, percent: meter.percent }
+  }
+  if (meter.resetsAt === undefined || mark.resetsAt === undefined) return mark
+  return isSameReset(meter.resetsAt, mark.resetsAt) ? mark : undefined
+}
+
+// Which gauges to announce: those at a level worse than any announced in the
+// same window, so one that flips between two levels speaks once. `marks` is the
+// memory to keep for next time; a gauge missing from the list keeps its mark.
+export function alerts(list: Meter[], seen: Record<string, UsageForecastAlert>) {
+  const marks = { ...seen }
+  const fresh: Meter[] = []
+  for (const meter of list) {
+    const old = marks[meter.id]
+    const mark = old && carryMark(meter, old)
+    if (!mark) delete marks[meter.id]
+    const isWorse = RANK[meter.level] > RANK[mark?.level ?? 'ok']
+    if (isWorse) fresh.push(meter)
+    if (!mark && !isWorse) continue
+    const resetsAt = meter.resetsAt ?? mark?.resetsAt
+    marks[meter.id] = {
+      level: isWorse ? meter.level : mark!.level,
+      // The highest seen, so a slow slide down still adds up to a drop.
+      percent: Math.max(meter.percent, mark?.percent ?? 0),
+      ...(resetsAt === undefined ? {} : { resetsAt }),
+    }
+  }
+  return { fresh, marks }
+}
+
+// The band's layouts, roomiest first: each needs `from` columns and to fit.
+const LAYOUTS = [
+  { from: 96, name: 'label', count: 10, gap: 3 },
+  { from: 66, name: 'short', count: 10, gap: 3 },
+  { from: 0, name: 'short', count: 5, gap: 3 },
+  { from: 0, name: 'short', count: 0, gap: 2 },
+] as const
+
+// The roomiest layout that keeps the band on one row; under that, figures
+// alone. `extra` is the cells a gauge's figure takes beyond its percentage.
+export function bandLayout(list: Meter[], columns: number, extra: (meter: Meter) => number = () => 0) {
+  const fits = (one: (typeof LAYOUTS)[number]) => {
+    const cells = list.map(
+      meter =>
+        meter[one.name].length +
+        (one.count ? one.count + 1 : 0) +
+        ` ${meter.percent}%`.length +
+        extra(meter),
+    )
+    const gaps = one.gap * (list.length - 1)
+    // Two more for the band's own padding.
+    return columns >= one.from && cells.reduce((a, b) => a + b, gaps + 2) <= columns
+  }
+  return LAYOUTS.find(fits) ?? LAYOUTS[LAYOUTS.length - 1]!
+}
+
 // A turn or two left, or a pace that runs out: worth a nudge.
 const TIGHT_TURNS = 5
-const HIGH_EFFORT = ['high', 'xhigh', 'max']
+const HIGH_EFFORT: unknown[] = ['high', 'xhigh', 'max']
+
+// What to try when a limit runs tight: the first that fits the model in use.
+const LEVERS: { fits: (m: UsageForecastModel) => boolean; say: (m: UsageForecastModel) => string }[] = [
+  { fits: m => HIGH_EFFORT.includes(m.effort), say: m => `lower effort (${m.effort})` },
+  { fits: m => /opus/i.test(m.model), say: () => 'Sonnet' },
+  { fits: m => /sonnet/i.test(m.model), say: () => 'Haiku for simple steps' },
+]
 
 // One line of advice from the gauges, or none: pressure on a limit first,
-// then context near auto-compact, then room to spare before a reset.
-export function hint(list: Meter[], model: UsageForecastModel | null, now: number): string | undefined {
-  const limits = list.filter(one => one.id !== 'context' && !one.isReset && one.resetsAt)
+// then context near auto-compact, then room to spare before a reset. `all` has
+// the gauges turned off too: they say nothing, but a full one leaves no room.
+export function hint(
+  list: Meter[],
+  model: UsageForecastModel | null,
+  now: number,
+  clockStyle: ClockStyle = '12h',
+  all: Meter[] = list,
+): string | undefined {
+  const isLive = (one: Meter) => one.id !== 'context' && !one.isReset && one.resetsAt
+  const limits = list.filter(isLive)
   const tight = limits.find(
-    one => one.runsOut || (one.turnsLeft !== undefined && one.turnsLeft <= TIGHT_TURNS),
+    ({ outlook }) =>
+      outlook.runsOut || (outlook.turnsLeft !== undefined && outlook.turnsLeft <= TIGHT_TURNS),
   )
   if (tight) {
-    const effort = model?.effort
-    const lever =
-      typeof effort === 'string' && HIGH_EFFORT.includes(effort)
-        ? `lower effort (${effort})`
-        : model && /opus/i.test(model.model)
-          ? 'Sonnet'
-          : model && /sonnet/i.test(model.model)
-            ? 'Haiku for simple steps'
-            : 'lower effort'
-    return `${tight.label} tight until ${clock(tight.resetsAt!, now)} · try ${lever}`
+    const lever = (model && LEVERS.find(one => one.fits(model))?.say(model)) ?? 'lower effort'
+    return `${tight.label} tight until ${clock(tight.resetsAt!, now, clockStyle)} · try ${lever}`
   }
 
-  const context = list.find(one => one.id === 'context')
+  const context = list.find(one => one.id === 'context')?.outlook
   if (context?.compacts && context.turnsLeft !== undefined && context.turnsLeft <= 3) {
     return `Compacts in ${turns(context.turnsLeft)} · /compact or /clear`
   }
 
   const soon = limits.find(one => one.id === 'five_hour' && one.resetsAt! - now <= HOUR)
-  if (soon && limits.every(one => one.percent < 50)) {
-    return `Room to spare before the ${clock(soon.resetsAt!, now)} reset`
+  if (soon && all.filter(isLive).every(one => one.percent < 50)) {
+    return `Room to spare before the ${clock(soon.resetsAt!, now, clockStyle)} reset`
   }
   return undefined
 }

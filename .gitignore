@@ -5,6 +5,10 @@
 .env
 .env.*
 .envrc
+.npmrc
+.mcp.json
+*.pem
+*.key
 
 # generated work — keep the folders, ignore the contents
 active/*

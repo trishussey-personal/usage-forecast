@@ -1,6 +1,6 @@
 {
   "name": "usage-forecast",
-  "version": "0.2.3",
+  "version": "0.3.0",
   "description": "Gauges for context, 5-hour and weekly usage: boxes that fill, a percentage, green/yellow/red, and a pace forecast.",
   "author": {
     "name": "Tris Hussey"
@@ -32,6 +32,24 @@
       "description": "5-hour or weekly use that turns the gauge red.",
       "default": 90
     },
+    "showContext": {
+      "type": "boolean",
+      "title": "Show the context gauge",
+      "description": "Draw the context window gauge, and toast for it.",
+      "default": true
+    },
+    "showFiveHour": {
+      "type": "boolean",
+      "title": "Show the 5-hour gauge",
+      "description": "Draw the 5-hour limit gauge, and toast for it.",
+      "default": true
+    },
+    "showWeekly": {
+      "type": "boolean",
+      "title": "Show the weekly gauge",
+      "description": "Draw the weekly limit gauge, and toast for it.",
+      "default": true
+    },
     "glyphs": {
       "type": "string",
       "title": "Box style",
@@ -42,6 +60,16 @@
       ],
       "default": "boxes"
     },
+    "clock": {
+      "type": "string",
+      "title": "Clock",
+      "description": "Reset times as 4:42pm (12h) or 16:42 (24h).",
+      "options": [
+        "12h",
+        "24h"
+      ],
+      "default": "12h"
+    },
     "band": {
       "type": "boolean",
       "title": "One-line band above the prompt",
@@ -51,7 +79,7 @@
     "alerts": {
       "type": "boolean",
       "title": "Toast when a gauge turns yellow or red",
-      "description": "Show a one-line toast once per window when a gauge crosses into yellow or red.",
+      "description": "Show a one-line toast when a gauge reaches yellow, then red, once each per window.",
       "default": true
     }
   }
