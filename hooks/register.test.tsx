@@ -313,22 +313,33 @@ test('a narrow pane keeps only the sparkline bars that fit', async ($, on) => {
   mock.clock(on, { now: NOW })
   on('ui.toast', () => ({ value: undefined }))
   on('session.measure', (_, e) => ({ changed: e.changed }))
+  const weekly = (percentUsed: number, hours: number, changed: SessionMeasureInput['changed']) => ({
+    ...MEASURE,
+    rateLimits: [
+      { kind: 'seven_day', percentUsed, resetsAt: new Date(NOW + hours * HOUR).toISOString() },
+    ],
+    changed,
+  })
   for (let i = 0; i < 12; i++) {
-    await $.session.measure({
-      ...MEASURE,
-      rateLimits: [
-        { kind: 'seven_day', percentUsed: 10 + i, resetsAt: new Date(NOW + 96 * HOUR).toISOString() },
-      ],
-      changed: ['context', 'rateLimits'],
-    })
+    await $.session.measure(weekly(10 + i, 96, ['context', 'rateLimits']))
   }
-  const ui = await $.ui.mount({ ...PANE, surface: 'desktop', props: { ...PANE.props, bodyColumns: 34 } })
-  const detail = await ui.find({ type: 'Text', text: /^resets in / })
-  // The weekly bars rise; the context ones are flat.
-  const bars = await ui.find({ type: 'Text', text: /^[▁▂▃▄▅▆▇█]*[▂▃▄▅▆▇█][▁▂▃▄▅▆▇█]*$/ })
-  expect(bars).toBeDefined()
-  expect(detail!.text.length + 1 + bars!.text.length).toBeLessThanOrEqual(32)
-  await ui.unmount()
+  // "Thu 12:00pm" is wider than "Thu 5:00am", and which one shows depends on the
+  // machine's time zone: a reset at each hour of the day covers them all.
+  const rooms = new Set<number>()
+  for (let hour = 0; hour < 24; hour++) {
+    await $.session.measure(weekly(21, 96 + hour, ['rateLimits']))
+    const ui = await $.ui.mount({ ...PANE, surface: 'desktop', props: { ...PANE.props, bodyColumns: 34 } })
+    const detail = await ui.find({ type: 'Text', text: /^resets in / })
+    // The weekly bars rise; the context ones are flat.
+    const bars = await ui.find({ type: 'Text', text: /^[▁▂▃▄▅▆▇█]*[▂▃▄▅▆▇█][▁▂▃▄▅▆▇█]*$/ })
+    const room = 32 - detail!.text.length - 1
+    rooms.add(room)
+    // Every bar that fits, and none where there is room for fewer than three.
+    expect(bars?.text.length ?? 0).toBe(room >= 3 ? room : 0)
+    await ui.unmount()
+  }
+  // Both cases came up.
+  expect([...rooms].some(room => room >= 3) && [...rooms].some(room => room < 3)).toBe(true)
 })
 
 test('threshold settings that make no sense fall back or are bounded', async () => {
