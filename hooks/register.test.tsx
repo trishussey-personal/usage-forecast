@@ -748,10 +748,21 @@ test('a newer figure from another session wins, and context stays this one\'s ow
   expect((await later.find({ type: 'Text', text: /^Weekly / }))?.text).toMatch(/ 80%$/)
   await later.unmount()
 
+  // A reply that moves no figure is still news: it goes out with its time.
+  await $.session.measure({ ...MEASURE, changed: ['cost'] })
+  expect((stored.five_hour as { at: number }).at).toBe(NOW + 7 * 60_000)
+  // And it doesn't beat the figure another session had meanwhile.
+  stored = { ...stored, five_hour: { at: NOW + 7.5 * 60_000, percentUsed: 60, resetsAt: FIVE_RESET } }
+  await clock.advance(6 * 60_000)
+
   // A /clear changes the context alone: no new limits, so nothing goes out.
   const before = JSON.stringify(stored)
   await $.session.measure({ ...MEASURE, context: { tokens: 0, window: 200_000, percent: 0 }, changed: ['context'] })
   expect(JSON.stringify(stored)).toBe(before)
+  // Nor does it make the old ones look new. The pane gives the oldest's age.
+  const pane = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await pane.find({ type: 'Text', text: /^As of 6m ago/ })).toBeDefined()
+  await pane.unmount()
 })
 
 test('only newer figures for the same window, or the one after it, are taken', async () => {
@@ -791,6 +802,9 @@ test('a damaged store is ignored', async ($, on) => {
         d: { ...good, resetsAt: 'soon' },
         e: { ...good, percentUsed: -1 },
         f: { ...good, at: NOW + 1 },
+        g: { ...good, percentUsed: 1e308 },
+        h: { ...good, resetsAt: '9999-01-01T00:00:00Z' },
+        i: { ...good, resetsAt: new Date(NOW - 8 * 24 * HOUR).toISOString() },
       },
       NOW,
     ),
@@ -802,4 +816,86 @@ test('a damaged store is ignored', async ($, on) => {
   })
   await $.session.measure(MEASURE)
   expect(toasts.length).toBe(2)
+})
+
+// What session.start needs beneath it.
+function starts(on: On, usage: SessionMeasureInput = MEASURE) {
+  on('command.register', () => ({ value: { command: 'gauges' } }))
+  on('session.usage', () => ({ value: { ...usage, startedAt: NOW } as never }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+}
+const START = { cwd: '/', surface: 'terminal', isInteractive: true } as const
+
+test('a figure stored during the auto-compact estimate is kept', async ($, on) => {
+  const { clock } = engine(on, { hasStore: false })
+  const theirs = { at: NOW + 100, percentUsed: 55, resetsAt: FIVE_RESET }
+  let stored: Record<string, unknown> = {}
+  on('store.get', () => ({ value: stored }))
+  on('store.set', (_, e) => {
+    stored = e.value as Record<string, unknown>
+    return { value: undefined }
+  })
+  on('session.usage', async () => {
+    stored = { five_hour: theirs }
+    await clock.advance(200)
+    return { value: { ...MEASURE, startedAt: NOW } as never }
+  })
+  await $.session.measure(MEASURE)
+  expect(stored.five_hour).toEqual(theirs)
+})
+
+test('figures from before the mod loaded count as old', async ($, on) => {
+  engine(on, { hasStore: false })
+  starts(on)
+  on('store.get', () => ({
+    value: { five_hour: { at: NOW - 60_000, percentUsed: 88, resetsAt: FIVE_RESET } },
+  }))
+  await $.session.start(START)
+  const band = await $.ui.mount({ ...BAND, surface: 'terminal' })
+  expect((await band.find({ type: 'Text', text: /^5-hour / }))?.text).toMatch(/ 88%$/)
+  expect((await band.find({ type: 'Text', text: /^Weekly / }))?.text).toMatch(/ ~72%$/)
+  await band.unmount()
+  const pane = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await pane.find({ type: 'Text', text: /^From before the gauges loaded\. Chats/ })).toBeDefined()
+  await pane.unmount()
+})
+
+test('another session\'s new window does not inherit the old one\'s turns', async () => {
+  const run = [86, 90, 94].map(p => ({ at: NOW - 2 * HOUR, tokens: 1, limits: { five_hour: p } }))
+  const own = {
+    at: NOW - 2 * HOUR,
+    context: null,
+    limits: [{ kind: 'five_hour', percentUsed: 94, resetsAt: new Date(NOW - HOUR).toISOString() }],
+  }
+  const shared = { five_hour: { at: NOW, percentUsed: 3, resetsAt: new Date(NOW + 4 * HOUR).toISOString() } }
+  const list = meters(freshest(own, shared, NOW), run, NOW, T)
+  expect(list[0]!.percent).toBe(3)
+  expect(list[0]!.outlook.turnsLeft).toBeUndefined()
+  expect(hint(list, null, NOW)).toBeUndefined()
+})
+
+test('a store that refuses the write changes nothing here', async ($, on) => {
+  const { toasts } = engine(on, { hasStore: false })
+  on('store.get', () => ({ value: undefined }))
+  on('store.set', () => {
+    throw new Error('locked')
+  })
+  await $.session.measure(MEASURE)
+  await $.session.measure(MEASURE)
+  expect(toasts.length).toBe(2)
+})
+
+test('the pane gives the age of its oldest figure', async ($, on) => {
+  const { clock } = engine(on, { hasStore: false })
+  on('store.set', () => ({ value: undefined }))
+  on('store.get', () => ({
+    value: { five_hour: { at: NOW + 60_000, percentUsed: 50, resetsAt: FIVE_RESET } },
+  }))
+  starts(on)
+  await $.session.measure(MEASURE)
+  await clock.advance(10 * 60_000)
+  await $.session.start(START)
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await ui.find({ type: 'Text', text: /^As of 10m ago/ })).toBeDefined()
+  await ui.unmount()
 })

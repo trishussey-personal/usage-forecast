@@ -111,11 +111,11 @@ Thresholds are kept between 0 and 100, a value that isn't a number falls back to
 - **Rate limits need a subscription.** On an API key there are no 5-hour or weekly figures; the context gauge still works.
 - **The context percentage is of the full window.** Auto-compact fires before 100%, so Claude Code's own notice can read higher.
 - **Not in Code Projects threads or on claude.ai.** Project threads run in the cloud, with no Claude Code screen to draw on and hooks turned off. Keep a local Claude Code session open instead: project threads spend the same 5-hour and weekly windows, so its gauges include them after its next reply.
-- **A new session shows its limits after its first reply.** The mod can't see which account a session uses. So it takes another session's figure only for a limit this session has had reported, and only for the same window or, once that has ended, the next one. With two accounts on one machine, a gauge can briefly show the other account's window right after a reset, until the next reply.
+- **A new session shows its limits after its first reply.** The mod can't see which account a session uses. So it takes another session's figure only for a limit this session has had reported, and only for the same window or, once that has ended, the next one. With two accounts on one machine, a gauge can briefly show the other account's window right after a reset, until the next reply. Each account's replies also replace the other's stored figures, so sharing works only now and then.
 
 ## Privacy
 
-The mod makes no network calls, runs no shell commands, and reads none of your files. It uses the usage figures Claude Code already has, and nothing leaves your machine.
+The mod makes no network calls, runs no shell commands, and reads none of your files. It uses the usage figures Claude Code already has, and the current model and effort for the hint. The mod itself sends nothing anywhere; Claude Code draws the gauges on whichever device you open the session on.
 
 It keeps one thing on disk: the latest percentage, reset time and reading time of each limit, so your sessions can share them. Claude Code holds that in the plugin's own store, a small JSON file in its configuration folder. No prompts, project names or account details go in it. You can check: `claude plugin validate .` lists every call the mod makes (`$.store` is that file).
 
@@ -128,6 +128,6 @@ claude plugin test .
 
 `tsconfig.json` extends `.claude-plugin/types/`, which Claude Code generates and git ignores. In a fresh clone your editor shows type errors until you load the mod once with `claude --plugin-dir .`.
 
-On pull requests, `.github/workflows/check.yml` runs both commands. It also fails if `hooks/` or `types/` changed without a higher `version` in `plugin.json`, or if `AGENTS.md` differs from `CLAUDE.md`.
+On pull requests and pushes to `main`, `.github/workflows/check.yml` runs both commands. On pull requests it also fails if `hooks/` or `types/` changed without a higher `version` in `plugin.json`, or if `AGENTS.md` differs from `CLAUDE.md`.
 
 The pure math lives in `hooks/gauge.ts`; the hooks and drawing in `hooks/register.tsx`.

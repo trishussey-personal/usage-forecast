@@ -301,7 +301,14 @@ function limitMeter(
   const trend = samples
     .map(one => one.limits?.[limit.kind])
     .filter((v): v is number => v !== undefined)
-  const counted = isReset || percent >= 100 ? null : turnsLeft(trend, 100, percent)
+  // Count this window's turns alone: the figure may be another session's, in a
+  // window that began after this one's last turn.
+  const startsAt = hasReset && known?.lengthMs ? resetsAt - known.lengthMs : -Infinity
+  const run = samples
+    .filter(one => one.at >= startsAt)
+    .map(one => one.limits?.[limit.kind])
+    .filter((v): v is number => v !== undefined)
+  const counted = isReset || percent >= 100 ? null : turnsLeft(run, 100, percent)
   const left = counted !== null && counted <= MAX_TURNS ? counted : null
 
   if (isReset) {
@@ -370,16 +377,18 @@ function pendingContext(): Meter {
 const isSameReset = (a: number, b: number) => Math.abs(a - b) <= 60_000
 
 // What the store holds, checked: it is a file, and another version of the mod
-// may have written it. A time ahead of now (a clock set back) would never be
-// beaten, so it is dropped.
+// may have written it. A reading time ahead of now (a clock set back) would
+// never be beaten, so it is dropped; so are windows long over or absurdly far
+// off, and the reset time is written out afresh.
 export function sharedFrom(stored: unknown, now: number): UsageForecastShared {
   if (typeof stored !== 'object' || stored === null || Array.isArray(stored)) return {}
   const good = Object.entries(stored).flatMap(([kind, one]) => {
     const { at, percentUsed, resetsAt } = (one ?? {}) as Record<string, unknown>
+    const reset = typeof resetsAt === 'string' ? Date.parse(resetsAt) : NaN
     return typeof at === 'number' && at <= now &&
-      typeof percentUsed === 'number' && percentUsed >= 0 &&
-      typeof resetsAt === 'string' && Number.isFinite(Date.parse(resetsAt))
-      ? [[kind, { at, percentUsed, resetsAt }] as const]
+      typeof percentUsed === 'number' && percentUsed >= 0 && percentUsed <= 1000 &&
+      reset > now - 7 * DAY && reset < now + 366 * DAY
+      ? [[kind, { at, percentUsed, resetsAt: new Date(reset).toISOString() }] as const]
       : []
   })
   return Object.fromEntries(good)

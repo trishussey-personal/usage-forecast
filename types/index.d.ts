@@ -12,7 +12,7 @@ export type UsageForecastLimit = {
 export type UsageForecastShared = Record<string, { at: number; percentUsed: number; resetsAt: string }>
 
 // What the gauges draw: this session's latest figures, and when an API response
-// last reported its limits.
+// last reported its limits (0 when that isn't known).
 export type UsageForecastReading = {
   at: number
   context: { tokens: number; window: number; percent: number } | null

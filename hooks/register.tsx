@@ -72,17 +72,23 @@ const STORE_KEY = 'limits-1'
 
 // Takes in what other sessions stored, and with `own` stores this session's
 // newer limits for them. A store that can't be read or written leaves the
-// gauges on this session's own figures.
-async function syncShared($: EngineInterface, now: number, own?: UsageForecastReading) {
+// gauges on what this session knows.
+async function syncShared($: EngineInterface, own?: UsageForecastReading) {
   let value: UsageForecastShared
   try {
-    value = sharedFrom(await $.store.get(STORE_KEY), now)
-    if (own && own.limits.length > 0) {
-      value = share(value, own)
-      await $.store.set(STORE_KEY, value)
-    }
+    const stored = await $.store.get(STORE_KEY)
+    // Read after the store: another session may have written a moment ago.
+    value = sharedFrom(stored, await $.clock.now())
   } catch {
     return
+  }
+  if (own && own.limits.length > 0) {
+    value = share(value, own)
+    try {
+      await $.store.set(STORE_KEY, value)
+    } catch {
+      // The next reply tries again.
+    }
   }
   if (JSON.stringify(await read($, shared)) !== JSON.stringify(value)) {
     await update($, shared, () => value)
@@ -187,17 +193,14 @@ export const register: Register = (on, options) => {
     const choice = await read($, band)
     if (choice && choice.setting !== hasBand) await update($, band, () => null)
     const usage = await $.session.usage()
-    const now = await $.clock.now()
-    // A reload answers with the last reply's figures again: they keep their age.
-    await update($, reading, old => {
-      const value = toReading(usage, now, undefined)
-      const isSame = JSON.stringify(old?.limits) === JSON.stringify(value.limits)
-      return old && isSame ? { ...value, at: old.at } : value
-    })
+    // A load answers with the last reply's figures, not new ones: they keep their
+    // age, or count as old when it isn't known (the mod enabled mid-session).
+    await update($, reading, old => toReading(usage, old?.at ?? 0, undefined))
     $.clock.every(60_000, () => {
-      void $.clock.now().then(at => syncShared($, at)).then(() => update($, tick, n => n + 1))
+      void update($, tick, n => n + 1)
+      void syncShared($)
     })
-    await syncShared($, now)
+    await syncShared($)
     void $.ui.open({ id: PANE, title: TITLE })
     const compactAt = await compactThreshold($)
     if (compactAt) await update($, reading, value => value && { ...value, compactAt })
@@ -229,13 +232,18 @@ export const register: Register = (on, options) => {
     // auto-compact line and take a sample.
     const isTurn = e.changed.includes('context')
     const compactAt = isTurn ? await compactThreshold($) : (await read($, reading))?.compactAt
-    // Limits are only as new as the last API response, and one adds to the cost.
-    // A change of context alone (a /clear, a rewind) brings no new figures.
-    const isReport = e.changed.includes('rateLimits') || (e.cost ? e.changed.includes('cost') : isTurn)
-    const last = isReport ? null : await read($, reading)
-    const value = toReading(e, last?.at ?? now, compactAt)
+    // Limits are only as new as the last API response: one adds to the cost, or
+    // moves a figure. A /clear, a rewind or a window running out does neither.
+    const last = await read($, reading)
+    const isReport =
+      (e.cost ? e.changed.includes('cost') : isTurn) ||
+      e.rateLimits.some(one => {
+        const old = last?.limits.find(({ kind }) => kind === one.kind)
+        return old?.percentUsed !== one.percentUsed || old.resetsAt !== one.resetsAt
+      })
+    const value = toReading(e, isReport ? now : (last?.at ?? 0), compactAt)
     await update($, reading, () => value)
-    await syncShared($, now, isReport ? value : undefined)
+    await syncShared($, isReport ? value : undefined)
 
     const context = value.context
     if (isTurn && context) {
@@ -281,7 +289,8 @@ export const register: Register = (on, options) => {
       return <Text dimColor>No usage reading yet. It arrives with the first reply.</Text>
     }
     const { all, list, now } = gauges
-    const ages = list.filter(meter => isOld(meter, now)).map(meter => now - meter.at!)
+    const times = list.filter(meter => isOld(meter, now)).map(meter => meter.at!)
+    const oldest = times.length > 0 ? Math.min(...times) : undefined
     const count = e.props.bodyColumns >= 34 ? 20 : 10
     const advice = hint(list, await read($, model), now, clockStyle, all)
     // As many of the latest bars as fit beside the detail; none under three.
@@ -326,8 +335,11 @@ export const register: Register = (on, options) => {
           </Box>
         ))}
         {advice && <Text dimColor>{advice}</Text>}
-        {ages.length > 0 && (
-          <Text dimColor>As of {duration(Math.max(...ages))} ago. Chats and other devices may have used more since.</Text>
+        {oldest !== undefined && (
+          <Text dimColor>
+            {oldest === 0 ? 'From before the gauges loaded.' : `As of ${duration(now - oldest)} ago.`} Chats and other
+            devices may have used more since.
+          </Text>
         )}
       </Box>
     )
