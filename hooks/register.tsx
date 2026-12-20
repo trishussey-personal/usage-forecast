@@ -2,13 +2,14 @@
 // weekly window, as boxes that fill, a percentage, and green/yellow/red.
 //
 // session.start: a first reading, the /gauges command, the pane, and a
-// minute tick so the countdowns move between turns.
+// minute tick so the countdowns move between turns and figures other sessions
+// stored come in.
 // command.run: /gauges opens the pane; `reset` forgets the samples and toasts,
 // `band` hides or shows the band for this session.
 // session.measure: the engine's own push after each main-thread turn and
-// whenever a rate-limit window moves a whole point; keeps the reading, the
-// per-turn samples for turns-left and sparklines, and toasts once on a turn
-// for the worse.
+// whenever a rate-limit window moves a whole point; keeps the reading, stores
+// its limits for other sessions, keeps the per-turn samples for turns-left and
+// sparklines, and toasts once on a turn for the worse.
 // turn.step: notes the main thread's model and effort for the hint line.
 // ui.render (Pane): the full gauges, on every surface.
 // ui.render (AbovePrompt): one compact row, terminal and desktop.
@@ -16,7 +17,7 @@
 import { atom, read, update } from 'claude-code'
 import type { ElementTable, EngineInterface, PluginOptions, Register, SessionUsage } from 'claude-code'
 
-import type { UsageForecastReading } from '../types'
+import type { UsageForecastReading, UsageForecastShared } from '../types'
 import {
   COLORS,
   WORDS,
@@ -24,8 +25,11 @@ import {
   bandLayout,
   boxes,
   duration,
+  freshest,
   hint,
   meters,
+  share,
+  sharedFrom,
   sparkline,
   thresholdsFrom,
   type ClockStyle,
@@ -36,14 +40,17 @@ import {
 const PANE = 'usage-forecast'
 const TITLE = 'Usage'
 const SAMPLES = 12
-// A reading older than this says how old it is: other sessions, chats and
+// A reading older than this says how old it is: chats, other machines and
 // Cowork spend the same 5-hour and weekly windows in the meantime.
 const STALE_MS = 5 * 60_000
 
 // Change a tag when that value's fields change: it declines what an earlier
 // version stored, which outlives a reload.
 const reading = atom({ plugin: 'usage-forecast', key: 'reading' } as const, null, {
-  shape: 'reading-4',
+  shape: 'reading-5',
+})
+const shared = atom({ plugin: 'usage-forecast', key: 'shared' } as const, {}, {
+  shape: 'shared-1',
 })
 const samples = atom({ plugin: 'usage-forecast', key: 'samples' } as const, [], {
   shape: 'samples-2',
@@ -58,6 +65,29 @@ const tick = atom({ plugin: 'usage-forecast', key: 'tick' } as const, 0)
 const band = atom({ plugin: 'usage-forecast', key: 'band' } as const, null, {
   shape: 'band-1',
 })
+
+// The key of the figures in the plugin's store, which every session on this
+// machine reads. Change it when their fields change.
+const STORE_KEY = 'limits-1'
+
+// Takes in what other sessions stored, and with `own` stores this session's
+// newer limits for them. A store that can't be read or written leaves the
+// gauges on this session's own figures.
+async function syncShared($: EngineInterface, now: number, own?: UsageForecastReading) {
+  let value: UsageForecastShared
+  try {
+    value = sharedFrom(await $.store.get(STORE_KEY), now)
+    if (own && own.limits.length > 0) {
+      value = share(value, own)
+      await $.store.set(STORE_KEY, value)
+    }
+  } catch {
+    return
+  }
+  if (JSON.stringify(await read($, shared)) !== JSON.stringify(value)) {
+    await update($, shared, () => value)
+  }
+}
 
 // Where auto-compact fires, from the free local /context estimate; absent
 // when it is off or the engine has no breakdown to give.
@@ -129,20 +159,18 @@ function settingsFrom(options: PluginOptions) {
 // The gauges as they stand now, or null before any reading. Reading the tick
 // redraws a drawing each minute, so countdowns and ages move between turns.
 async function current($: EngineInterface, settings: ReturnType<typeof settingsFrom>) {
-  const value = await read($, reading)
-  if (value === null) return null
+  const own = await read($, reading)
+  if (own === null) return null
   await read($, tick)
   const now = await $.clock.now()
+  const value = freshest(own, await read($, shared), now)
   const all = meters(value, await read($, samples), now, settings.thresholds, settings.clockStyle)
-  const age = now - value.at
-  return {
-    all,
-    list: all.filter(meter => !settings.hidden.includes(meter.id)),
-    now,
-    age,
-    isStale: age >= STALE_MS,
-  }
+  return { all, list: all.filter(meter => !settings.hidden.includes(meter.id)), now }
 }
+
+// Other sessions spend the limits too, so a figure reported a while ago may be
+// low. Context is this session's own, and never old.
+const isOld = (meter: Meter, now: number) => meter.at !== undefined && now - meter.at >= STALE_MS
 
 export const register: Register = (on, options) => {
   const settings = settingsFrom(options)
@@ -167,8 +195,9 @@ export const register: Register = (on, options) => {
       return old && isSame ? { ...value, at: old.at } : value
     })
     $.clock.every(60_000, () => {
-      void update($, tick, n => n + 1)
+      void $.clock.now().then(at => syncShared($, at)).then(() => update($, tick, n => n + 1))
     })
+    await syncShared($, now)
     void $.ui.open({ id: PANE, title: TITLE })
     const compactAt = await compactThreshold($)
     if (compactAt) await update($, reading, value => value && { ...value, compactAt })
@@ -200,8 +229,13 @@ export const register: Register = (on, options) => {
     // auto-compact line and take a sample.
     const isTurn = e.changed.includes('context')
     const compactAt = isTurn ? await compactThreshold($) : (await read($, reading))?.compactAt
-    const value = toReading(e, now, compactAt)
+    // Limits are only as new as the last API response, and one adds to the cost.
+    // A change of context alone (a /clear, a rewind) brings no new figures.
+    const isReport = e.changed.includes('rateLimits') || (e.cost ? e.changed.includes('cost') : isTurn)
+    const last = isReport ? null : await read($, reading)
+    const value = toReading(e, last?.at ?? now, compactAt)
     await update($, reading, () => value)
+    await syncShared($, now, isReport ? value : undefined)
 
     const context = value.context
     if (isTurn && context) {
@@ -246,7 +280,8 @@ export const register: Register = (on, options) => {
     if (gauges === null) {
       return <Text dimColor>No usage reading yet. It arrives with the first reply.</Text>
     }
-    const { all, list, now, age, isStale } = gauges
+    const { all, list, now } = gauges
+    const ages = list.filter(meter => isOld(meter, now)).map(meter => now - meter.at!)
     const count = e.props.bodyColumns >= 34 ? 20 : 10
     const advice = hint(list, await read($, model), now, clockStyle, all)
     // As many of the latest bars as fit beside the detail; none under three.
@@ -291,8 +326,8 @@ export const register: Register = (on, options) => {
           </Box>
         ))}
         {advice && <Text dimColor>{advice}</Text>}
-        {isStale && (
-          <Text dimColor>As of {duration(age)} ago. Other sessions may have used more since.</Text>
+        {ages.length > 0 && (
+          <Text dimColor>As of {duration(Math.max(...ages))} ago. Chats and other devices may have used more since.</Text>
         )}
       </Box>
     )
@@ -304,14 +339,14 @@ export const register: Register = (on, options) => {
     if (gauges === null || gauges.list.length === 0) return next(e)
 
     const { Box, Text } = $.ui.resolve(e)
-    // Other sessions spend the limits too: an old figure is dim, with a ~.
-    const isOld = (meter: Meter) => gauges.isStale && meter.id !== 'context'
-    const layout = bandLayout(gauges.list, e.props.bodyColumns, meter => (isOld(meter) ? 1 : 0))
+    const { list, now } = gauges
+    // An old figure is dim, with a ~.
+    const layout = bandLayout(list, e.props.bodyColumns, meter => (isOld(meter, now) ? 1 : 0))
 
     return (
       <Box flexDirection="row" columnGap={layout.gap} paddingX={1}>
-        {gauges.list.map(meter => {
-          const isDim = meter.isReset || isOld(meter)
+        {list.map(meter => {
+          const isDim = meter.isReset || isOld(meter, now)
           return (
             <Text key={meter.id}>
               <Text dimColor>{meter[layout.name]} </Text>
@@ -323,7 +358,7 @@ export const register: Register = (on, options) => {
                 tabular
                 dimColor={isDim || meter.isPending}
               >
-                {isOld(meter) ? '~' : ''}
+                {isOld(meter, now) ? '~' : ''}
                 {meter.percent}%
               </Text>
             </Text>

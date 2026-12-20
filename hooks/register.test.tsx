@@ -8,10 +8,13 @@ import {
   boxes,
   burnRate,
   clock,
+  freshest,
   hint,
   levelFor,
   meters,
   pace,
+  share,
+  sharedFrom,
   sparkline,
   thresholdsFrom,
   turnsLeft,
@@ -360,9 +363,11 @@ test('threshold settings that make no sense fall back or are bounded', async () 
   })
 })
 
-// Stands for the engine beneath the mod; answers the toasts shown so far.
-function engine(on: On, now = NOW) {
-  const clock = mock.clock(on, { now })
+// Stands for the engine beneath the mod; answers the toasts shown so far. A
+// test that answers the store itself says so.
+function engine(on: On, { hasStore = true } = {}) {
+  const clock = mock.clock(on, { now: NOW })
+  if (hasStore) mock.store(on)
   const toasts: string[] = []
   on('ui.toast', (_, e) => {
     toasts.push(e.text)
@@ -702,4 +707,99 @@ test('no room to spare while a gauge that is turned off is nearly full', async (
   const shown = all.filter(one => one.id === 'five_hour')
   expect(hint(shown, null, NOW)).toMatch(/^Room to spare/)
   expect(hint(shown, null, NOW, '12h', all)).toBeUndefined()
+})
+
+const WEEK_RESET = new Date(NOW + 96 * HOUR).toISOString()
+const FIVE_RESET = new Date(NOW + 2 * HOUR).toISOString()
+
+test('a newer figure from another session wins, and context stays this one\'s own', async ($, on) => {
+  let stored: Record<string, unknown> = {}
+  const { clock } = engine(on, { hasStore: false })
+  on('command.register', () => ({ value: { command: 'gauges' } }))
+  on('session.usage', () => ({ value: { ...MEASURE, startedAt: NOW } as never }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('store.get', () => ({ value: stored }))
+  on('store.set', (_, e) => {
+    stored = e.value as Record<string, unknown>
+    return { value: undefined }
+  })
+  await $.session.measure(MEASURE)
+  // This session's own limits went out, and nothing else.
+  expect(stored).toEqual({
+    seven_day: { at: NOW, percentUsed: 72, resetsAt: WEEK_RESET },
+    five_hour: { at: NOW, percentUsed: 40, resetsAt: FIVE_RESET },
+  })
+
+  // Six minutes on, another session has spent more of the 5-hour window.
+  stored = { ...stored, five_hour: { at: NOW + 5.5 * 60_000, percentUsed: 55, resetsAt: FIVE_RESET } }
+  await clock.advance(6 * 60_000)
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+
+  const band = await $.ui.mount({ ...BAND, surface: 'terminal' })
+  expect((await band.find({ type: 'Text', text: /^5-hour / }))?.text).toMatch(/ 55%$/)
+  expect((await band.find({ type: 'Text', text: /^Weekly / }))?.text).toMatch(/ ~72%$/)
+  expect((await band.find({ type: 'Text', text: /^Context / }))?.text).toMatch(/ 65%$/)
+  await band.unmount()
+
+  // The minute tick brings the next one in, with no reply here.
+  stored = { ...stored, seven_day: { at: NOW + 6.5 * 60_000, percentUsed: 80, resetsAt: WEEK_RESET } }
+  await clock.advance(60_000)
+  const later = await $.ui.mount({ ...BAND, surface: 'terminal' })
+  expect((await later.find({ type: 'Text', text: /^Weekly / }))?.text).toMatch(/ 80%$/)
+  await later.unmount()
+
+  // A /clear changes the context alone: no new limits, so nothing goes out.
+  const before = JSON.stringify(stored)
+  await $.session.measure({ ...MEASURE, context: { tokens: 0, window: 200_000, percent: 0 }, changed: ['context'] })
+  expect(JSON.stringify(stored)).toBe(before)
+})
+
+test('only newer figures for the same window, or the one after it, are taken', async () => {
+  const own = (resetsAt: string) => ({
+    at: NOW - 60_000,
+    context: null,
+    limits: [{ kind: 'five_hour', percentUsed: 40, resetsAt }],
+  })
+  const other = (at: number, resetsAt: string) => ({ five_hour: { at, percentUsed: 70, resetsAt } })
+  const percent = (reading: ReturnType<typeof own>, shared: ReturnType<typeof other>) =>
+    freshest(reading, shared, NOW).limits[0]!.percentUsed
+  const later = new Date(NOW + 4 * HOUR).toISOString()
+  const ended = new Date(NOW - 30_000).toISOString()
+
+  expect(percent(own(FIVE_RESET), other(NOW, FIVE_RESET))).toBe(70)
+  expect(percent(own(FIVE_RESET), other(NOW - 120_000, FIVE_RESET))).toBe(40)
+  // A different window while this one runs: another account.
+  expect(percent(own(FIVE_RESET), other(NOW, later))).toBe(40)
+  expect(percent(own(ended), other(NOW, later))).toBe(70)
+  // A limit this session never had (an API key) is not added.
+  expect(freshest({ ...own(FIVE_RESET), limits: [] }, other(NOW, FIVE_RESET), NOW).limits).toEqual([])
+
+  // An older reading never overwrites a newer stored one.
+  const stored = other(NOW, FIVE_RESET)
+  expect(share(stored, own(FIVE_RESET))).toEqual(stored)
+})
+
+test('a damaged store is ignored', async ($, on) => {
+  const good = { at: NOW, percentUsed: 5, resetsAt: FIVE_RESET }
+  for (const bad of [null, 'x', 7, [good]]) expect(sharedFrom(bad, NOW)).toEqual({})
+  expect(
+    sharedFrom(
+      {
+        a: good,
+        b: null,
+        c: { ...good, at: '1' },
+        d: { ...good, resetsAt: 'soon' },
+        e: { ...good, percentUsed: -1 },
+        f: { ...good, at: NOW + 1 },
+      },
+      NOW,
+    ),
+  ).toEqual({ a: good })
+
+  const { toasts } = engine(on, { hasStore: false })
+  on('store.get', () => {
+    throw new Error('locked')
+  })
+  await $.session.measure(MEASURE)
+  expect(toasts.length).toBe(2)
 })

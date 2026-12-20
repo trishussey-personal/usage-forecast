@@ -6,6 +6,7 @@ import type {
   UsageForecastModel,
   UsageForecastReading,
   UsageForecastSample,
+  UsageForecastShared,
 } from '../types'
 
 export type Level = 'ok' | 'warn' | 'danger'
@@ -63,6 +64,8 @@ export type Meter = {
   // Percent at each recent turn, oldest first, for the sparkline.
   trend: number[]
   resetsAt?: number
+  // When a limit's figure was reported. Context is always this session's own.
+  at?: number
   outlook: Outlook
 }
 
@@ -281,6 +284,7 @@ const MAX_TURNS = 50
 function limitMeter(
   limit: UsageForecastLimit,
   samples: UsageForecastSample[],
+  readAt: number,
   now: number,
   t: Thresholds,
   clockStyle: ClockStyle,
@@ -332,6 +336,7 @@ function limitMeter(
         ? `resets in ${duration(resetsAt - now)} · ${clock(resetsAt, now, clockStyle)}`
         : '',
     trend,
+    at: limit.at ?? readAt,
     ...(hasReset ? { resetsAt } : {}),
     outlook: {
       ...(forecast ? { forecast } : {}),
@@ -361,6 +366,55 @@ function pendingContext(): Meter {
   }
 }
 
+// Two reset times for one window: the same moment, give or take a wobble.
+const isSameReset = (a: number, b: number) => Math.abs(a - b) <= 60_000
+
+// What the store holds, checked: it is a file, and another version of the mod
+// may have written it. A time ahead of now (a clock set back) would never be
+// beaten, so it is dropped.
+export function sharedFrom(stored: unknown, now: number): UsageForecastShared {
+  if (typeof stored !== 'object' || stored === null || Array.isArray(stored)) return {}
+  const good = Object.entries(stored).flatMap(([kind, one]) => {
+    const { at, percentUsed, resetsAt } = (one ?? {}) as Record<string, unknown>
+    return typeof at === 'number' && at <= now &&
+      typeof percentUsed === 'number' && percentUsed >= 0 &&
+      typeof resetsAt === 'string' && Number.isFinite(Date.parse(resetsAt))
+      ? [[kind, { at, percentUsed, resetsAt }] as const]
+      : []
+  })
+  return Object.fromEntries(good)
+}
+
+// The shared figures with a reading's own added where they are newer.
+export function share(shared: UsageForecastShared, reading: UsageForecastReading): UsageForecastShared {
+  const next = { ...shared }
+  for (const { kind, percentUsed, resetsAt } of reading.limits) {
+    if (!resetsAt || (shared[kind]?.at ?? 0) > reading.at) continue
+    next[kind] = { at: reading.at, percentUsed, resetsAt }
+  }
+  return next
+}
+
+// The reading with each limit at its newest known figure. The mod cannot see
+// which account a session uses, so it goes by the window: another session's
+// figure counts only for a limit this session has too, in the same window, or
+// in a live one after this session's own has ended.
+export function freshest(
+  reading: UsageForecastReading,
+  shared: UsageForecastShared,
+  now: number,
+): UsageForecastReading {
+  const limits = reading.limits.map(own => {
+    const other = shared[own.kind]
+    if (!other || other.at <= reading.at || !own.resetsAt) return own
+    const ownReset = Date.parse(own.resetsAt)
+    const otherReset = Date.parse(other.resetsAt)
+    const isOurs = isSameReset(ownReset, otherReset) || (ownReset <= now && otherReset > now)
+    return isOurs ? { kind: own.kind, ...other } : own
+  })
+  return { ...reading, limits }
+}
+
 // Every gauge the reading has a figure for, context first, then the windows.
 // Context with no tokens yet is drawn pending; with tokens but no reported
 // window there is no percentage to draw, so it is left out.
@@ -374,7 +428,7 @@ export function meters(
   const list: Meter[] = []
   if (reading.context) list.push(contextMeter(reading.context, reading.compactAt, samples, t))
   else if (reading.contextPending) list.push(pendingContext())
-  for (const limit of reading.limits) list.push(limitMeter(limit, samples, now, t, clockStyle))
+  for (const limit of reading.limits) list.push(limitMeter(limit, samples, reading.at, now, t, clockStyle))
   const rank = (id: string) => (ORDER.includes(id) ? ORDER.indexOf(id) : ORDER.length)
   return list.sort((a, b) => rank(a.id) - rank(b.id))
 }
@@ -392,8 +446,8 @@ function carryMark(meter: Meter, mark: UsageForecastAlert): UsageForecastAlert |
     if (!isEmptied) return mark
     return meter.level === 'ok' ? undefined : { level: meter.level, percent: meter.percent }
   }
-  const isNext = Math.abs((meter.resetsAt ?? NaN) - (mark.resetsAt ?? NaN)) > 60_000
-  return isNext ? undefined : mark
+  if (meter.resetsAt === undefined || mark.resetsAt === undefined) return mark
+  return isSameReset(meter.resetsAt, mark.resetsAt) ? mark : undefined
 }
 
 // Which gauges to announce: those at a level worse than any announced in the

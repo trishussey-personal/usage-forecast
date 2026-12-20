@@ -1,11 +1,18 @@
-// One rate-limit window as the last API response reported it.
+// One rate-limit window as an API response reported it.
 export type UsageForecastLimit = {
   kind: string
   percentUsed: number
   resetsAt?: string
+  // When another session had it reported; absent on this session's own.
+  at?: number
 }
 
-// What the gauges draw: the latest figures, and when they were read.
+// The newest figure any session on this machine has had for each window, by
+// kind: what the plugin's store holds between sessions.
+export type UsageForecastShared = Record<string, { at: number; percentUsed: number; resetsAt: string }>
+
+// What the gauges draw: this session's latest figures, and when an API response
+// last reported its limits.
 export type UsageForecastReading = {
   at: number
   context: { tokens: number; window: number; percent: number } | null
@@ -41,6 +48,8 @@ declare module 'claude-code' {
   interface PluginState {
     'usage-forecast': {
       reading: Shaped<UsageForecastReading | null>
+      // The store's copy, refreshed each minute and on each reply.
+      shared: Shaped<UsageForecastShared>
       samples: Shaped<UsageForecastSample[]>
       // Meter id -> what was already announced, so a toast fires once.
       alerted: Shaped<Record<string, UsageForecastAlert>>

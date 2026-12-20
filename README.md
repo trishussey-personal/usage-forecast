@@ -38,6 +38,7 @@ Ctx 65%  5h 40%  Wk 72%
 ## How it works
 
 - **Where the numbers come from.** `$.session.usage()` and the `session.measure` event, the same figures the status line uses. Context is input tokens over the model's window. The 5-hour and weekly figures are what the last API reply reported.
+- **Shared between sessions.** Each reply here stores the 5-hour and weekly figures it reported, and every open session on this machine picks them up within a minute. So a reply in one session refreshes the limit gauges in all of them. Context is always the session's own.
 - **Colors.** The mod uses the theme colors `success`, `warning` and `error`, not fixed hex values. They follow your Claude Code theme, so they work in light and dark mode.
 - **Words beside the colors.** Each gauge also says **OK**, **Watch** or **High**, so it reads without color.
 - **Pace forecast.** A straight line over the part of the window that's gone. If that line hits 100% before the reset, the gauge turns yellow even under your threshold. No forecast until 10% of the window has passed, because earlier guesses are noise.
@@ -47,13 +48,13 @@ Ctx 65%  5h 40%  Wk 72%
 - **Reset times.** Each countdown also gives the clock time, in the time zone of the machine Claude Code runs on, with the day when it is more than 20 hours out.
 - **Hint line.** At most one dim line at the bottom of the pane, only when there is something to say: a limit running tight (with the lever that would help, from your current model and effort), context about to auto-compact, or room to spare before a reset under an hour away. The band never changes shape for it.
 - **Toasts.** One toast when a gauge turns yellow and one when it turns red, once each per window. A gauge that improves, or flips back and forth, stays quiet. For context, a compaction or `/clear` starts over.
-- **Old readings.** After 5 minutes without a reply, the band dims the 5-hour and weekly gauges and marks them `~40%`, and the pane says how old the reading is.
+- **Old readings.** After 5 minutes without a reply in any session, the band dims the 5-hour and weekly gauges and marks them `~40%`, and the pane says how old the reading is.
 
 | Hook | What it does |
 | --- | --- |
-| `session.start` | First reading, `/gauges` command, opens the pane, starts a one-minute tick for countdowns |
+| `session.start` | First reading, `/gauges` command, opens the pane, starts a one-minute tick for countdowns and other sessions' figures |
 | `command.run` | Answers `/gauges`, `/gauges reset` and `/gauges band` |
-| `session.measure` | New reading after each turn, and whenever a limit moves a whole point; a per-turn sample for turns left and sparklines |
+| `session.measure` | New reading after each turn, and whenever a limit moves a whole point, stored for your other sessions; a per-turn sample for turns left and sparklines |
 | `turn.step` | Notes the main thread's model and effort for the hint line; changes nothing |
 | `ui.render` `Pane` | The full gauges, on every surface (terminal, desktop, VS Code, mobile) |
 | `ui.render` `AbovePrompt` | The compact band (terminal and desktop) |
@@ -106,14 +107,17 @@ Thresholds are kept between 0 and 100, a value that isn't a number falls back to
 
 ## Limits
 
-- **Limits only update when this session talks to the API.** Other sessions, claude.ai chats and Cowork spend the same 5-hour and weekly windows. After 5 minutes the band and the pane mark the reading as old.
+- **Limits only update when a Claude Code session with this mod talks to the API.** Sessions on this machine share their figures, but claude.ai chats, Cowork and other machines spend the same 5-hour and weekly windows unseen until the next reply here. After 5 minutes the band and the pane mark the reading as old.
 - **Rate limits need a subscription.** On an API key there are no 5-hour or weekly figures; the context gauge still works.
 - **The context percentage is of the full window.** Auto-compact fires before 100%, so Claude Code's own notice can read higher.
 - **Not in Code Projects threads or on claude.ai.** Project threads run in the cloud, with no Claude Code screen to draw on and hooks turned off. Keep a local Claude Code session open instead: project threads spend the same 5-hour and weekly windows, so its gauges include them after its next reply.
+- **A new session shows its limits after its first reply.** The mod can't see which account a session uses. So it takes another session's figure only for a limit this session has had reported, and only for the same window or, once that has ended, the next one. With two accounts on one machine, a gauge can briefly show the other account's window right after a reset, until the next reply.
 
 ## Privacy
 
-The mod makes no network calls, reads and writes no files, and runs no shell commands. It reads the usage figures Claude Code already has, and keeps them in Claude Code's own session state. You can check: `claude plugin validate .` lists every call it makes.
+The mod makes no network calls, runs no shell commands, and reads none of your files. It uses the usage figures Claude Code already has, and nothing leaves your machine.
+
+It keeps one thing on disk: the latest percentage, reset time and reading time of each limit, so your sessions can share them. Claude Code holds that in the plugin's own store, a small JSON file in its configuration folder. No prompts, project names or account details go in it. You can check: `claude plugin validate .` lists every call the mod makes (`$.store` is that file).
 
 ## Develop
 

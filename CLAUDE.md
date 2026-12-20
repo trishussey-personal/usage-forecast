@@ -9,7 +9,7 @@ A Claude Code mod (plugin) that draws three usage gauges: context window, 5-hour
 - `.claude-plugin/plugin.json` — manifest, version, and `userConfig` settings (thresholds, gauges shown, glyphs, clock, band, alerts). `marketplace.json` sets this repo up as its own marketplace; `icon.png` is the listing icon.
 - `hooks/hooks.json` — loads `hooks/register.tsx`.
 - `hooks/register.tsx` — the hooks (`session.start`, `command.run` for `/gauges`, `session.measure`, `turn.step`, `ui.render` Pane and AbovePrompt) and the stored atoms. Change an atom's `shape` tag whenever its stored fields change.
-- `hooks/gauge.ts` — the pure math: levels, pace, turns left, boxes, durations, which toasts to show, the band's layout.
+- `hooks/gauge.ts` — the pure math: levels, pace, turns left, boxes, durations, which toasts to show, the band's layout, which session's limit figures are newest.
 - `hooks/register.test.tsx` — tests, run with `claude plugin test .`.
 - `types/index.d.ts` — the plugin's public types. `.claude-plugin/types/` is generated and ignored by git.
 - `.github/workflows/check.yml` — PR checks: validate, tests, a version bump when `hooks/` or `types/` change, `AGENTS.md` equal to `CLAUDE.md`.
@@ -24,7 +24,7 @@ Fixed locations:
 
 - Never write to the project root. Generated files, one-off scripts, and scratch output go in `active/` or a subfolder of it.
 - Run commands yourself rather than handing them back to be pasted. The only exception is a command that needs credentials only the user holds.
-- This mod uses no secrets, network, files or shell. Keep it that way: the README's Privacy section promises it.
+- This mod uses no secrets, network, shell or `$.fs`; the one thing it keeps on disk is the limit figures in `$.store`. Keep it that way: the README's Privacy section promises it.
 - Before installing a package you have not used in this project before, confirm it exists, is the intended package (not a near-miss name), and has a real history.
 - After finishing any development pass, spawn a fresh QA reviewer with no project context (`tickety-boo:qa-reviewer`) before reporting done. Fix its blockers and should-fix items and re-run it; stop when only nits remain or after three rounds, and report anything still open.
 - When you make a mistake, append one dated line to **Lab notes** below describing what not to try next time, written for a future instance of you.
