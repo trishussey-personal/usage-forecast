@@ -249,7 +249,10 @@ export const register: Register = (on, options) => {
 
     const context = value.context
     if (isTurn && context) {
-      const limits = Object.fromEntries(value.limits.map(one => [one.kind, one.percentUsed]))
+      // A figure from a window already over (a rewind before the next reply)
+      // would pass for one in the window that followed.
+      const live = value.limits.filter(one => !one.resetsAt || Date.parse(one.resetsAt) > now)
+      const limits = Object.fromEntries(live.map(one => [one.kind, one.percentUsed]))
       await update($, samples, list =>
         [...list, { at: now, tokens: context.tokens, window: context.window, limits }].slice(-SAMPLES),
       )

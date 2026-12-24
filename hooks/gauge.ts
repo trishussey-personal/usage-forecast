@@ -85,8 +85,9 @@ export type Outlook = {
   // The pace, average or recent, runs the window out before it resets, on
   // enough evidence to color the gauge.
   runsOut?: boolean
-  // The forecast says it runs out, on however little evidence: no color, but
-  // no talk of room to spare either.
+  // Either pace, average or recent, runs out, on however little evidence and
+  // even if the forecast shows only the other: no color, but no talk of room to
+  // spare either.
   mayRunOut?: boolean
 }
 
@@ -277,7 +278,7 @@ function limitOutlook(percent: number, points: Point[], resetsAt: number, length
   const average = pace(percent, resetsAt, lengthMs, now)
   if (!average) return null
   const { remaining } = average
-  const recent = project(percent, points.length > 1 ? recentSpeed(points, now, recentMs) : average.perMs, remaining)
+  const recent = project(percent, points.length > 0 ? recentSpeed(points, now, recentMs) : average.perMs, remaining)
   const rate = burnRate(average.perMs, lengthMs)
   const isApart =
     average.runsOutIn !== null && recent.runsOutIn !== null
@@ -290,6 +291,8 @@ function limitOutlook(percent: number, points: Point[], resetsAt: number, length
   let forecast: string
   if (high.runsOutIn === null) {
     forecast = `On pace for ~${isApart ? `${low.projected}–` : ''}${high.projected}% at reset`
+  } else if (low.runsOutIn === null && low.projected >= 100) {
+    forecast = `Runs out in ${duration(high.runsOutIn)}, or right at reset`
   } else if (low.runsOutIn === null) {
     forecast = `~${low.projected}% at reset, or out in ${duration(high.runsOutIn)}`
   } else if (isApart) {
@@ -300,7 +303,7 @@ function limitOutlook(percent: number, points: Point[], resetsAt: number, length
   return {
     forecast,
     rate: isApart ? `${rate}, lately ${burnRate(recent.perMs, lengthMs)}` : rate,
-    mayRunOut: high.runsOutIn !== null,
+    mayRunOut: average.runsOutIn !== null || recent.runsOutIn !== null,
     runsOut: (average.runsOutIn !== null && average.isFirm) || isBurst,
   }
 }
@@ -415,16 +418,12 @@ function limitMeter(
   } else if (percent >= 100) {
     forecast = 'Limit reached'
   } else if (hasReset && known?.lengthMs && known.recentMs) {
-    // The window began empty and stands at this figure as of its reading. One
-    // of unknown age can't be placed, and leaves the average alone.
+    // The window began empty and stands at this figure as of its reading. With
+    // no turn in between (or a figure of unknown age, at 0) there is nothing to
+    // tell a recent pace from the average.
+    const between = run.filter(one => one.at > startsAt && one.at < readingAt)
     const points =
-      readingAt > startsAt
-        ? [
-            { at: startsAt, percent: 0 },
-            ...run.filter(one => one.at > startsAt && one.at < readingAt),
-            { at: readingAt, percent },
-          ]
-        : []
+      between.length > 0 ? [{ at: startsAt, percent: 0 }, ...between, { at: readingAt, percent }] : []
     const outlook = limitOutlook(percent, points, resetsAt, known.lengthMs, known.recentMs, now)
     if (outlook) ({ forecast, rate, mayRunOut, runsOut } = outlook)
     if (runsOut) level = worse(level, 'warn')
@@ -631,7 +630,7 @@ const LEVERS: { fits: (m: UsageForecastModel) => boolean; say: (m: UsageForecast
 // One line of advice from the gauges, or none: pressure on a limit first,
 // then context near auto-compact, then room to spare before a reset. `all` has
 // the gauges turned off too: they say nothing, but one that is
-// half used or forecast to run out leaves no room.
+// half used, or may run out at either pace, leaves no room.
 export function hint(
   list: Meter[],
   model: UsageForecastModel | null,

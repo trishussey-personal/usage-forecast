@@ -364,6 +364,8 @@ test('the forecast gives both ends when the recent pace differs', async () => {
   // Both do.
   expect(paced(60, 2, [[1, 10]]).outlook.forecast).toBe('Runs out in 48m to 1h 20m')
   expect(paced(60, 2, [[1, 28]]).outlook.forecast).toMatch(/^Runs out in 1h 20m, 1h 40m before reset$/)
+  // The slow end lands on the reset itself.
+  expect(paced(25, 1.25, [[0.25, 0]]).outlook.forecast).toBe('Runs out in 3h 0m, or right at reset')
   // The week goes by its last day.
   expect(paced(30, 72, [[24, 5], [48, 10], [71, 30]], 'seven_day').outlook.forecast).toBe('~70% at reset, or out in 3d 12h')
 })
@@ -374,7 +376,11 @@ test('with no turns to go by, the recent pace is the average', async () => {
   expect(paced(12, 0.8, [[0.4, 2]]).outlook.forecast).toBe('On pace for ~75% at reset')
   // Turns from before this window, or after the figure was reported, don't count.
   expect(paced(30, 3, [[-1, 90]]).outlook.forecast).toBe('On pace for ~50% at reset')
-  expect(paced(30, 3, [[2.5, 4]], 'five_hour', { at: NOW - HOUR }).outlook.forecast).toBe('On pace for ~30–50% at reset')
+  expect(paced(30, 3, [[2.5, 4]], 'five_hour', { at: NOW - HOUR }).outlook.forecast).toBe('On pace for ~50% at reset')
+  // An hour idle with no turn before the figure: still nothing to compare.
+  expect(paced(30, 3, [], 'five_hour', { at: NOW - HOUR }).outlook.note).toBe('~10%/h')
+  // With one, the idle hour counts as no use.
+  expect(paced(30, 3, [[1, 15], [2.5, 4]], 'five_hour', { at: NOW - HOUR }).outlook.forecast).toBe('On pace for ~30–50% at reset')
   // A figure of unknown age has no recent pace.
   expect(paced(30, 3, [[2, 8]], 'five_hour', { at: 0 }).outlook.forecast).toBe('On pace for ~50% at reset')
   // A figure that went down is no pace at all, not a negative one.
@@ -390,21 +396,65 @@ test('a fast recent pace colors the gauge only past half the limit', async () =>
   // 50 + 2 x 30 is the 110% line; 50 + 2 x 29 is under it.
   expect(paced(50, 3, [[2, 20]]).level).toBe('warn')
   expect(paced(50, 3, [[2, 21]]).level).toBe('ok')
+  // Too close to the average to count as a burst: 105% and 113%.
+  expect(paced(63, 3, [[2, 38]])).toMatchObject({ level: 'ok', outlook: { mayRunOut: true } })
   // Slowing down does not take back what the average says.
   expect(paced(66, 3, [[2, 60]]).level).toBe('warn')
 })
 
-test('forty turns in an hour all count toward the pace, and the last dozen draw', async ($, on) => {
+test('no room to spare while only the recent pace runs out', async () => {
+  // 99% on average and 107% lately: close enough for one figure.
+  const week = paced(40, 68, [[44, 24.5]], 'seven_day')
+  expect(week.outlook.forecast).toBe('On pace for ~99% at reset')
+  expect(week.outlook.mayRunOut).toBe(true)
+})
+
+test('turns left goes by the last dozen turns, however long the history', async () => {
+  // Thirty turns at 1 point and 1k each, then twelve at 2 points and 5k.
+  const samples = Array.from({ length: 42 }, (_, i) => {
+    const late = Math.max(0, i - 30)
+    return { at: NOW - (42 - i) * 60_000, tokens: 1000 * (i + 4 * late), window: 200_000, limits: { five_hour: i + late } }
+  })
+  const reading = {
+    at: NOW,
+    context: { tokens: 85_000, window: 200_000, percent: 43 },
+    limits: [{ kind: 'five_hour', percentUsed: 52, resetsAt: new Date(NOW + HOUR).toISOString() }],
+  }
+  const [context, limit] = meters(reading, samples, NOW, T)
+  expect(context!.outlook.turnsLeft).toBe(23)
+  expect(context!.trend.length).toBe(12)
+  expect(limit!.outlook.turnsLeft).toBe(24)
+  expect(limit!.trend.length).toBe(12)
+})
+
+test('a turn that still carries the last window\'s figure is not counted in the new one', async ($, on) => {
   const { clock } = engine(on)
-  // 10% at 3 hours in to 50% at 4: far more turns than a sparkline shows.
-  for (let i = 0; i <= 40; i++) {
-    if (i > 0) await clock.advance(90_000)
-    await $.session.measure({ ...MEASURE, rateLimits: five(10 + i, NOW + 2 * HOUR).rateLimits })
+  const reset = NOW + 0.1 * HOUR
+  await $.session.measure(five(90, reset))
+  // A rewind after the reset, before any reply: the old figure, at a new time.
+  await clock.advance(0.5 * HOUR)
+  await $.session.measure({ ...five(90, reset), ...{ context: MEASURE.context, changed: ['context'] } })
+  await clock.advance(0.6 * HOUR)
+  await $.session.measure({ ...MEASURE, rateLimits: five(20, reset + 5 * HOUR).rateLimits })
+  await clock.advance(0.5 * HOUR)
+  await $.session.measure({ ...MEASURE, rateLimits: five(30, reset + 5 * HOUR).rateLimits })
+  const ui = await $.ui.mount({ ...PANE, props: { ...PANE.props, bodyColumns: 80 }, surface: 'terminal' })
+  expect(await ui.find({ type: 'Text', text: /^~20%\/h/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /lately/ })).toBeUndefined()
+  await ui.unmount()
+})
+
+test('every turn of a busy hour counts toward the pace, and the last dozen draw', async ($, on) => {
+  const { clock } = engine(on)
+  // 10% at 3 hours in to 50% at 4, over 160 turns.
+  for (let i = 0; i <= 160; i++) {
+    if (i > 0) await clock.advance(22_500)
+    await $.session.measure({ ...MEASURE, rateLimits: five(10 + i / 4, NOW + 2 * HOUR).rateLimits })
   }
   const ui = await $.ui.mount({ ...PANE, props: { ...PANE.props, bodyColumns: 80 }, surface: 'terminal' })
   expect(await ui.find({ type: 'Text', text: /^On pace for ~63–90% at reset$/ })).toBeDefined()
-  expect(await ui.find({ type: 'Text', text: /^~13%\/h, lately ~40%\/h · ~50 turns left$/ })).toBeDefined()
-  expect(await ui.find({ type: 'Text', text: /^▁[▁-█]{10}█$/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /^~13%\/h, lately ~40%\/h$/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /^▁▁[▂-▅]{10}$/ })).toBeDefined()
   await ui.unmount()
 })
 
