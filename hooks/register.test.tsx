@@ -280,7 +280,16 @@ test('the hint line', async () => {
     /^5-hour tight until .* · try lower effort \(high\)$/,
   )
   expect(hint(list, { model: 'claude-opus-5-5', effort: 'low' }, NOW)).toMatch(/· try Sonnet$/)
-  expect(hint(list, { model: 'claude-haiku-5-5' }, NOW)).toMatch(/· try lower effort$/)
+  // Fable steps down to Opus, and effort comes first when it is high.
+  expect(hint(list, { model: 'claude-fable-5-2', effort: 'medium' }, NOW)).toMatch(/· try Opus$/)
+  expect(hint(list, { model: 'claude-fable-5-2', effort: 'max' }, NOW)).toMatch(/· try lower effort \(max\)$/)
+  expect(hint(list, { model: 'claude-haiku-5-5', effort: 'medium' }, NOW)).toMatch(/· try lower effort \(medium\)$/)
+  // Nothing lower to try: the line says only that the limit is tight.
+  for (const effort of ['low', undefined]) {
+    expect(hint(list, { model: 'claude-haiku-5-5', effort }, NOW)).toMatch(/^5-hour tight until [^·]*$/)
+  }
+  // No turn seen yet, so no model to go by.
+  expect(hint(list, null, NOW)).toMatch(/· try lower effort$/)
 
   // Low use with the reset under an hour away.
   expect(hint(meters(limit(20, 30 * 60_000), [], NOW, T), null, NOW)).toMatch(/^Room to spare before the /)
@@ -295,6 +304,43 @@ test('the hint line', async () => {
     T,
   )
   expect(hint(ctx, null, NOW)).toBe('Compacts in ~2 turns · /compact or /clear')
+})
+
+test('a pace that runs out colors the gauge only once it is well founded', async () => {
+  const at = (percent: number, gone: number, kind = 'five_hour', hours = 5) => {
+    const resetsAt = new Date(NOW + (1 - gone) * hours * HOUR).toISOString()
+    const list = meters({ at: NOW, context: null, limits: [{ kind, percentUsed: percent, resetsAt }] }, [], NOW, T)
+    return { ...list[0]!, tight: hint(list, null, NOW) }
+  }
+  // 11% in half an hour, or in the week's first 17 hours: said, not colored.
+  for (const early of [at(11, 0.1), at(11, 0.1, 'seven_day', 168)]) {
+    expect(early.outlook.forecast).toMatch(/^Runs out in .* before reset$/)
+    expect(early.level).toBe('ok')
+    expect(early.outlook.runsOut).toBeUndefined()
+    expect(early.tight).toBeUndefined()
+  }
+  // Barely past 100% is a coin toss, however late.
+  expect(at(63, 0.6)).toMatchObject({ level: 'ok', outlook: { forecast: expect.stringMatching(/^Runs out in /) } })
+  // The line is 110% exactly: 109.5%, which rounds up to it, stays green.
+  expect(at(55, 0.5).level).toBe('warn')
+  expect(at(46, 0.42).level).toBe('ok')
+  // Well past, with a quarter of the window gone or half the limit used.
+  expect(at(30, 0.25)).toMatchObject({ level: 'warn', outlook: { runsOut: true } })
+  expect(at(30, 0.24).level).toBe('ok')
+  expect(at(50, 0.15)).toMatchObject({ level: 'warn', outlook: { runsOut: true } })
+  expect(at(49, 0.15).level).toBe('ok')
+  // The thresholds hold on their own, however early.
+  expect(at(70, 0.05).level).toBe('warn')
+  expect(at(90, 0.05).level).toBe('danger')
+})
+
+test('an early burst does not toast; the same pace later does', async ($, on) => {
+  const { toasts } = engine(on)
+  await $.session.measure(five(11, NOW + 4.5 * HOUR))
+  expect(toasts.length).toBe(0)
+  await $.session.measure(five(50, NOW + 4 * HOUR))
+  expect(toasts.length).toBe(1)
+  expect(toasts[0]).toMatch(/^5-hour at 50% · Runs out in /)
 })
 
 test('limit turns left counts from the figure now, and hides past 50', async () => {
@@ -711,6 +757,30 @@ test('no room to spare while a gauge that is turned off is nearly full', async (
 
 const WEEK_RESET = new Date(NOW + 96 * HOUR).toISOString()
 const FIVE_RESET = new Date(NOW + 2 * HOUR).toISOString()
+
+test('no room to spare while another limit is forecast to run out', async () => {
+  const week = (percent: number, gone: number) =>
+    meters(
+      {
+        at: NOW,
+        context: null,
+        limits: [
+          { kind: 'five_hour', percentUsed: 20, resetsAt: new Date(NOW + 0.5 * HOUR).toISOString() },
+          { kind: 'seven_day', percentUsed: percent, resetsAt: new Date(NOW + (1 - gone) * 168 * HOUR).toISOString() },
+        ],
+      },
+      [],
+      NOW,
+      T,
+    )
+  // Too early to color the weekly gauge, but it says it runs out.
+  const list = week(20, 0.15)
+  expect(list[1]).toMatchObject({ level: 'ok' })
+  expect(hint(list, null, NOW)).toBeUndefined()
+  // The same with the weekly gauge turned off.
+  expect(hint(list.slice(0, 1), null, NOW, '12h', list)).toBeUndefined()
+  expect(hint(week(10, 0.15), null, NOW)).toMatch(/^Room to spare before the /)
+})
 
 test('a newer figure from another session wins, and context stays this one\'s own', async ($, on) => {
   let stored: Record<string, unknown> = {}

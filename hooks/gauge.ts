@@ -81,8 +81,12 @@ export type Outlook = {
   turnsLeft?: number
   // Context counts toward the auto-compact line, not the full window.
   compacts?: boolean
-  // The straight-line pace runs the window out before it resets.
+  // The straight-line pace runs the window out before it resets, on enough
+  // evidence to color the gauge.
   runsOut?: boolean
+  // The forecast says it runs out, on however little evidence: no color, but
+  // no talk of room to spare either.
+  mayRunOut?: boolean
 }
 
 export type ClockStyle = '12h' | '24h'
@@ -113,6 +117,14 @@ function nameFor(kind: string): { label: string; short: string } {
 // Below this share of a window gone, a projection is noise (3% in five
 // minutes "projects" 180%), so no pace is drawn and no color escalates.
 const MIN_ELAPSED = 0.1
+
+// A pace that runs out is said as soon as it is drawn, but colors the gauge
+// (and so toasts and hints) only when it lands well past full, with this share
+// of the window gone or this much of the limit used. A burst at the start
+// projects past 100% and then settles.
+const FIRM_PROJECTED = 110
+const FIRM_ELAPSED = 0.25
+const FIRM_PERCENT = 50
 
 // Theme keys: they follow the person's light or dark theme.
 export const COLORS: Record<Level, string> = {
@@ -203,7 +215,8 @@ export function tokens(n: number): string {
 }
 
 // Straight-line pace over the part of the window gone: where it lands at the
-// reset, whether it runs out first, and how fast it is going.
+// reset, whether it runs out first, how fast it is going, and whether there is
+// enough behind it to color a gauge.
 export function pace(percent: number, resetsAt: number, lengthMs: number, now: number) {
   const remaining = resetsAt - now
   const elapsed = lengthMs - remaining
@@ -217,6 +230,9 @@ export function pace(percent: number, resetsAt: number, lengthMs: number, now: n
     runsOutIn: msToFull < remaining ? msToFull : null,
     remaining,
     perMs,
+    isFirm:
+      percent / (elapsed / lengthMs) >= FIRM_PROJECTED &&
+      (elapsed >= lengthMs * FIRM_ELAPSED || percent >= FIRM_PERCENT),
   }
 }
 
@@ -298,6 +314,7 @@ function limitMeter(
   let forecast: string | undefined
   let rate: string | undefined
   let runsOut = false
+  let mayRunOut = false
   const trend = samples
     .map(one => one.limits?.[limit.kind])
     .filter((v): v is number => v !== undefined)
@@ -319,8 +336,11 @@ function limitMeter(
     const p = pace(percent, resetsAt, known.lengthMs, now)
     if (p) rate = burnRate(p.perMs, known.lengthMs)
     if (p?.runsOutIn != null) {
-      level = worse(level, 'warn')
-      runsOut = true
+      mayRunOut = true
+      if (p.isFirm) {
+        level = worse(level, 'warn')
+        runsOut = true
+      }
       forecast = `Runs out in ${duration(p.runsOutIn)}, ${duration(p.remaining - p.runsOutIn)} before reset`
     } else if (p) {
       forecast = `On pace for ~${p.projected}% at reset`
@@ -350,6 +370,7 @@ function limitMeter(
       ...(note ? { note } : {}),
       ...(left === null ? {} : { turnsLeft: left }),
       ...(runsOut ? { runsOut } : {}),
+      ...(mayRunOut ? { mayRunOut } : {}),
     },
   }
 }
@@ -509,20 +530,25 @@ export function bandLayout(list: Meter[], columns: number, extra: (meter: Meter)
   return LAYOUTS.find(fits) ?? LAYOUTS[LAYOUTS.length - 1]!
 }
 
-// A turn or two left, or a pace that runs out: worth a nudge.
+// A few turns left, or a pace that runs out: worth a nudge.
 const TIGHT_TURNS = 5
 const HIGH_EFFORT: unknown[] = ['high', 'xhigh', 'max']
 
-// What to try when a limit runs tight: the first that fits the model in use.
+// What to try when a limit runs tight: the first that fits the model in use,
+// each model stepping down to the next cheaper one. None fits a Haiku, or a
+// model with no name here, unless its effort is known to be medium or more.
 const LEVERS: { fits: (m: UsageForecastModel) => boolean; say: (m: UsageForecastModel) => string }[] = [
   { fits: m => HIGH_EFFORT.includes(m.effort), say: m => `lower effort (${m.effort})` },
+  { fits: m => /fable/i.test(m.model), say: () => 'Opus' },
   { fits: m => /opus/i.test(m.model), say: () => 'Sonnet' },
   { fits: m => /sonnet/i.test(m.model), say: () => 'Haiku for simple steps' },
+  { fits: m => m.effort === 'medium', say: m => `lower effort (${m.effort})` },
 ]
 
 // One line of advice from the gauges, or none: pressure on a limit first,
 // then context near auto-compact, then room to spare before a reset. `all` has
-// the gauges turned off too: they say nothing, but a full one leaves no room.
+// the gauges turned off too: they say nothing, but one that is
+// half used or forecast to run out leaves no room.
 export function hint(
   list: Meter[],
   model: UsageForecastModel | null,
@@ -537,8 +563,8 @@ export function hint(
       outlook.runsOut || (outlook.turnsLeft !== undefined && outlook.turnsLeft <= TIGHT_TURNS),
   )
   if (tight) {
-    const lever = (model && LEVERS.find(one => one.fits(model))?.say(model)) ?? 'lower effort'
-    return `${tight.label} tight until ${clock(tight.resetsAt!, now, clockStyle)} · try ${lever}`
+    const lever = model ? LEVERS.find(one => one.fits(model))?.say(model) : 'lower effort'
+    return `${tight.label} tight until ${clock(tight.resetsAt!, now, clockStyle)}` + (lever ? ` · try ${lever}` : '')
   }
 
   const context = list.find(one => one.id === 'context')?.outlook
@@ -547,7 +573,7 @@ export function hint(
   }
 
   const soon = limits.find(one => one.id === 'five_hour' && one.resetsAt! - now <= HOUR)
-  if (soon && all.filter(isLive).every(one => one.percent < 50)) {
+  if (soon && all.filter(isLive).every(one => one.percent < 50 && !one.outlook.mayRunOut)) {
     return `Room to spare before the ${clock(soon.resetsAt!, now, clockStyle)} reset`
   }
   return undefined
