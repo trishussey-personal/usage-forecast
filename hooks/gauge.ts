@@ -72,17 +72,18 @@ export type Meter = {
 // Where a gauge is heading. Every field is absent when there is too little to
 // go on.
 export type Outlook = {
-  // "On pace for ~58% at reset", "Runs out in 1h 10m ...", and for context
+  // "On pace for ~58% at reset", "Runs out in 1h 10m ...", or both ends when the
+  // recent pace differs ("~67% at reset, or out in 1h 10m"), and for context
   // "~9 turns left at this pace". Toasts repeat it.
   forecast?: string
-  // "~13%/h · ~15 turns left" for a limit: its own line, kept out of toasts.
+  // "~13%/h, lately ~25%/h · ~15 turns left" for a limit: its own line, kept out of toasts.
   note?: string
   // Turns until the window fills (or context auto-compacts), at recent pace.
   turnsLeft?: number
   // Context counts toward the auto-compact line, not the full window.
   compacts?: boolean
-  // The straight-line pace runs the window out before it resets, on enough
-  // evidence to color the gauge.
+  // The pace, average or recent, runs the window out before it resets, on
+  // enough evidence to color the gauge.
   runsOut?: boolean
   // The forecast says it runs out, on however little evidence: no color, but
   // no talk of room to spare either.
@@ -94,10 +95,11 @@ export type ClockStyle = '12h' | '24h'
 const HOUR = 3_600_000
 const DAY = 24 * HOUR
 
-// Each window's length, so its start is resetsAt less the length.
-const WINDOWS: Record<string, { label: string; short: string; lengthMs?: number }> = {
-  five_hour: { label: '5-hour', short: '5h', lengthMs: 5 * HOUR },
-  seven_day: { label: 'Weekly', short: 'Wk', lengthMs: 7 * DAY },
+// Each window's length, so its start is resetsAt less the length, and how far
+// back its recent pace looks: a whole day for the week, so nights count too.
+const WINDOWS: Record<string, { label: string; short: string; lengthMs?: number; recentMs?: number }> = {
+  five_hour: { label: '5-hour', short: '5h', lengthMs: 5 * HOUR, recentMs: HOUR },
+  seven_day: { label: 'Weekly', short: 'Wk', lengthMs: 7 * DAY, recentMs: DAY },
   spend_limit: { label: 'Spend', short: '$' },
 }
 
@@ -214,6 +216,18 @@ export function tokens(n: number): string {
   return String(n)
 }
 
+// Where a speed lands at the reset, and when it fills the window if sooner.
+function project(percent: number, perMs: number, remaining: number) {
+  const landsAt = percent + perMs * remaining
+  const msToFull = (100 - percent) / perMs
+  return {
+    landsAt,
+    projected: Math.round(landsAt),
+    runsOutIn: msToFull < remaining ? msToFull : null,
+    perMs,
+  }
+}
+
 // Straight-line pace over the part of the window gone: where it lands at the
 // reset, whether it runs out first, how fast it is going, and whether there is
 // enough behind it to color a gauge.
@@ -224,15 +238,70 @@ export function pace(percent: number, resetsAt: number, lengthMs: number, now: n
     return null
   }
   const perMs = percent / elapsed
-  const msToFull = (100 - percent) / perMs
   return {
-    projected: Math.round(percent + perMs * remaining),
-    runsOutIn: msToFull < remaining ? msToFull : null,
+    ...project(percent, perMs, remaining),
     remaining,
-    perMs,
     isFirm:
       percent / (elapsed / lengthMs) >= FIRM_PROJECTED &&
       (elapsed >= lengthMs * FIRM_ELAPSED || percent >= FIRM_PERCENT),
+  }
+}
+
+// A window's percent used at a moment in it.
+type Point = { at: number; percent: number }
+
+// The speed over the last `spanMs`, from the points known in the window, oldest
+// first. Between two points the climb is taken as even, so a gap in the history
+// reads as the average across it; after the last, nothing more was used.
+export function recentSpeed(points: Point[], now: number, spanMs: number): number {
+  const from = Math.max(now - spanMs, points[0]!.at)
+  const next = points.findIndex(one => one.at > from)
+  const last = points[points.length - 1]!
+  let then = last.percent
+  if (next > 0) {
+    const a = points[next - 1]!
+    const b = points[next]!
+    then = a.percent + ((b.percent - a.percent) * (from - a.at)) / (b.at - a.at)
+  }
+  return now > from ? Math.max(0, last.percent - then) / (now - from) : 0
+}
+
+// Under these the two paces say the same thing, and one figure is enough.
+const SPREAD_POINTS = 10
+const SPREAD_SHARE = 0.1
+
+// A limit's forecast: the average pace since the window began, and the recent
+// one where it lands somewhere else. The two are the ends of a range, in the
+// order of their size. Null while it is too early for either.
+function limitOutlook(percent: number, points: Point[], resetsAt: number, lengthMs: number, recentMs: number, now: number) {
+  const average = pace(percent, resetsAt, lengthMs, now)
+  if (!average) return null
+  const { remaining } = average
+  const recent = project(percent, points.length > 1 ? recentSpeed(points, now, recentMs) : average.perMs, remaining)
+  const rate = burnRate(average.perMs, lengthMs)
+  const isApart =
+    average.runsOutIn !== null && recent.runsOutIn !== null
+      ? Math.abs(average.runsOutIn - recent.runsOutIn) >= lengthMs * SPREAD_SHARE
+      : Math.abs(average.landsAt - recent.landsAt) >= SPREAD_POINTS
+  // A burst can color the gauge too, but only past half the limit.
+  const isBurst = isApart && recent.landsAt >= FIRM_PROJECTED && percent >= FIRM_PERCENT
+  const [low, high] = isApart && recent.perMs < average.perMs ? [recent, average] : [average, isApart ? recent : average]
+
+  let forecast: string
+  if (high.runsOutIn === null) {
+    forecast = `On pace for ~${isApart ? `${low.projected}–` : ''}${high.projected}% at reset`
+  } else if (low.runsOutIn === null) {
+    forecast = `~${low.projected}% at reset, or out in ${duration(high.runsOutIn)}`
+  } else if (isApart) {
+    forecast = `Runs out in ${duration(high.runsOutIn)} to ${duration(low.runsOutIn)}`
+  } else {
+    forecast = `Runs out in ${duration(high.runsOutIn)}, ${duration(remaining - high.runsOutIn)} before reset`
+  }
+  return {
+    forecast,
+    rate: isApart ? `${rate}, lately ${burnRate(recent.perMs, lengthMs)}` : rate,
+    mayRunOut: high.runsOutIn !== null,
+    runsOut: (average.runsOutIn !== null && average.isFirm) || isBurst,
   }
 }
 
@@ -271,8 +340,9 @@ function contextMeter(
 ): Meter {
   // Auto-compact fires before the window is full: count toward that line.
   const ceiling = compactAt && compactAt < context.window ? compactAt : context.window
+  const recent = samples.slice(-TURNS)
   const left = turnsLeft(
-    samples.map(one => one.tokens),
+    recent.map(one => one.tokens),
     ceiling,
   )
   const until = ceiling === context.window ? 'left at this pace' : 'until auto-compact'
@@ -284,7 +354,7 @@ function contextMeter(
     level: levelFor(context.percent, t.contextWarnAt, t.contextDangerAt),
     isReset: false,
     detail: `${tokens(context.tokens)} / ${tokens(context.window)}`,
-    trend: samples
+    trend: recent
       .filter(one => one.window)
       .map(one => Math.round((one.tokens / one.window!) * 100)),
     outlook: {
@@ -293,6 +363,9 @@ function contextMeter(
     },
   }
 }
+
+// The latest turns that sparklines and turns left go by.
+const TURNS = 12
 
 // Past this many turns the estimate is noise from whole-point steps.
 const MAX_TURNS = 50
@@ -315,36 +388,46 @@ function limitMeter(
   let rate: string | undefined
   let runsOut = false
   let mayRunOut = false
+  const readingAt = limit.at ?? readAt
   const trend = samples
+    .slice(-TURNS)
     .map(one => one.limits?.[limit.kind])
     .filter((v): v is number => v !== undefined)
   // Count this window's turns alone: the figure may be another session's, in a
   // window that began after this one's last turn.
   const startsAt = hasReset && known?.lengthMs ? resetsAt - known.lengthMs : -Infinity
-  const run = samples
-    .filter(one => one.at >= startsAt)
-    .map(one => one.limits?.[limit.kind])
-    .filter((v): v is number => v !== undefined)
-  const counted = isReset || percent >= 100 ? null : turnsLeft(run, 100, percent)
+  const run = samples.flatMap(one => {
+    const used = one.limits?.[limit.kind]
+    return used !== undefined && one.at >= startsAt ? [{ at: one.at, percent: used }] : []
+  })
+  const counted =
+    isReset || percent >= 100
+      ? null
+      : turnsLeft(
+          run.slice(-TURNS).map(one => one.percent),
+          100,
+          percent,
+        )
   const left = counted !== null && counted <= MAX_TURNS ? counted : null
 
   if (isReset) {
     forecast = 'Window reset; your next turn refreshes it'
   } else if (percent >= 100) {
     forecast = 'Limit reached'
-  } else if (hasReset && known?.lengthMs) {
-    const p = pace(percent, resetsAt, known.lengthMs, now)
-    if (p) rate = burnRate(p.perMs, known.lengthMs)
-    if (p?.runsOutIn != null) {
-      mayRunOut = true
-      if (p.isFirm) {
-        level = worse(level, 'warn')
-        runsOut = true
-      }
-      forecast = `Runs out in ${duration(p.runsOutIn)}, ${duration(p.remaining - p.runsOutIn)} before reset`
-    } else if (p) {
-      forecast = `On pace for ~${p.projected}% at reset`
-    }
+  } else if (hasReset && known?.lengthMs && known.recentMs) {
+    // The window began empty and stands at this figure as of its reading. One
+    // of unknown age can't be placed, and leaves the average alone.
+    const points =
+      readingAt > startsAt
+        ? [
+            { at: startsAt, percent: 0 },
+            ...run.filter(one => one.at > startsAt && one.at < readingAt),
+            { at: readingAt, percent },
+          ]
+        : []
+    const outlook = limitOutlook(percent, points, resetsAt, known.lengthMs, known.recentMs, now)
+    if (outlook) ({ forecast, rate, mayRunOut, runsOut } = outlook)
+    if (runsOut) level = worse(level, 'warn')
   }
 
   const note = [rate, left === null ? undefined : `${turns(left)} left`].filter(Boolean).join(' · ')
@@ -363,7 +446,7 @@ function limitMeter(
         ? `resets in ${duration(resetsAt - now)} · ${clock(resetsAt, now, clockStyle)}`
         : '',
     trend,
-    at: limit.at ?? readAt,
+    at: readingAt,
     ...(hasReset ? { resetsAt } : {}),
     outlook: {
       ...(forecast ? { forecast } : {}),

@@ -24,7 +24,7 @@ export type UsageForecastReading = {
 }
 
 // Context tokens and each window's percent used after each main-thread turn,
-// oldest first, for turns-left and the sparklines.
+// oldest first, for the recent pace, turns-left and the sparklines.
 export type UsageForecastSample = {
   at: number
   tokens: number

@@ -8,8 +8,8 @@
 // `band` hides or shows the band for this session.
 // session.measure: the engine's own push after each main-thread turn and
 // whenever a rate-limit window moves a whole point; keeps the reading, stores
-// its limits for other sessions, keeps the per-turn samples for turns-left and
-// sparklines, and toasts once on a turn for the worse.
+// its limits for other sessions, keeps the per-turn samples for the recent
+// pace, turns-left and sparklines, and toasts once on a turn for the worse.
 // turn.step: notes the main thread's model and effort for the hint line.
 // ui.render (Pane): the full gauges, on every surface.
 // ui.render (AbovePrompt): one compact row, terminal and desktop.
@@ -39,7 +39,9 @@ import {
 
 const PANE = 'usage-forecast'
 const TITLE = 'Usage'
-const SAMPLES = 12
+// Turns kept: enough for the recent pace to look back an hour or a day. The
+// sparklines and turns left use only the last dozen.
+const SAMPLES = 200
 // A reading older than this says how old it is: chats, other machines and
 // Cowork spend the same 5-hour and weekly windows in the meantime.
 const STALE_MS = 5 * 60_000

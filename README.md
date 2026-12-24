@@ -41,8 +41,9 @@ Ctx 65%  5h 40%  Wk 72%
 - **Shared between sessions.** Each reply here stores the 5-hour and weekly figures it reported, and every open session on this machine picks them up within a minute. So a reply in one session refreshes the limit gauges in all of them. Context is always the session's own.
 - **Colors.** The mod uses the theme colors `success`, `warning` and `error`, not fixed hex values. They follow your Claude Code theme, so they work in light and dark mode.
 - **Words beside the colors.** Each gauge also says **OK**, **Watch** or **High**, so it reads without color.
-- **Pace forecast.** A straight line over the part of the window that's gone. If that line hits 100% before the reset, the pane says when. The gauge also turns yellow, even under your threshold, once the line lands at 110% or more and either a quarter of the window has passed or half the limit is used, so a busy first half hour doesn't set it off. No forecast until 10% of the window has passed, because earlier guesses are noise.
-- **Burn rate.** The same line as a speed: percent per hour for the 5-hour window, per day for the weekly one.
+- **Pace forecast.** A straight line, at the average speed over the part of the window that's gone. If that line hits 100% before the reset, the pane says when. The gauge also turns yellow, even under your threshold, once the line lands at 110% or more and either a quarter of the window has passed or half the limit is used, so a busy first half hour doesn't set it off. No forecast until 10% of the window has passed, because earlier guesses are noise.
+- **Recent pace.** The last hour of the 5-hour window, or the last day of the weekly one, drawn as a second line. When it lands somewhere clearly different, the forecast gives both ends: `On pace for ~50–74% at reset`, `~67% at reset, or out in 1h 10m`, or `Runs out in 48m to 1h 20m`. A fast recent pace turns the gauge yellow only once half the limit is used, and a slow one never takes a warning back. It goes by this session's turns, up to the last 200, so in a new session the forecast stays one figure until there is some history.
+- **Burn rate.** The same lines as speeds: percent per hour for the 5-hour window, per day for the weekly one, with the recent one beside it when it differs (`~13%/h, lately ~25%/h`).
 - **Turns left.** Average growth per turn since the last drop (a compaction, `/clear` or a reset). For context it counts toward the auto-compact line when auto-compact is on, since that is what you hit first; for the 5-hour and weekly windows, toward 100%, shown only up to 50 turns (beyond that, whole-point steps make it noise).
 - **Sparklines.** The last dozen turns of each gauge, scaled to their own range (at least 5 points, so a one-point step draws small), and only as many bars as fit beside the countdown.
 - **Reset times.** Each countdown also gives the clock time, in the time zone of the machine Claude Code runs on, with the day when it is more than 20 hours out.
@@ -54,7 +55,7 @@ Ctx 65%  5h 40%  Wk 72%
 | --- | --- |
 | `session.start` | First reading, `/gauges` command, opens the pane, starts a one-minute tick for countdowns and other sessions' figures |
 | `command.run` | Answers `/gauges`, `/gauges reset` and `/gauges band` |
-| `session.measure` | New reading after each turn, and whenever a limit moves a whole point, stored for your other sessions; a per-turn sample for turns left and sparklines |
+| `session.measure` | New reading after each turn, and whenever a limit moves a whole point, stored for your other sessions; a per-turn sample for the recent pace, turns left and sparklines |
 | `turn.step` | Notes the main thread's model and effort for the hint line; changes nothing |
 | `ui.render` `Pane` | The full gauges, on every surface (terminal, desktop, VS Code, mobile) |
 | `ui.render` `AbovePrompt` | The compact band (terminal and desktop) |
@@ -102,7 +103,7 @@ Thresholds are kept between 0 and 100, a value that isn't a number falls back to
 | Command | What it does |
 | --- | --- |
 | `/gauges` | Reopens the pane after you close it |
-| `/gauges reset` | Clears the turn history (turns left, sparklines) and the toast memory |
+| `/gauges reset` | Clears the turn history (recent pace, turns left, sparklines) and the toast memory |
 | `/gauges band` | Hides or shows the band for this session; the `/config` setting stays as it is |
 
 ## Limits
